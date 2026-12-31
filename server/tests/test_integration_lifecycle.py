@@ -5,6 +5,7 @@ with a strictly local MockTransport; this is NOT a device delivery test.
 """
 from __future__ import annotations
 
+import importlib
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -21,20 +22,26 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app import db
+from app.api.routes import events
 from app.config import Settings
 from app.main import create_app
-from app.api.routes import events
 from app.models import (
-    Alert, AlertState, AlertStep, Base, Device, EscalationProfile,
-    EscalationStepDefinition, Project,
+    Alert,
+    AlertState,
+    AlertStep,
+    Base,
+    Device,
+    EscalationProfile,
+    EscalationStepDefinition,
+    Project,
 )
 from app.services import auth, dispatch
 from app.services.alerts import coerce_aware, now
 from app.services.push import FcmClient, ServiceAccount
 from app.services.ratelimit import RateLimiter
-from app.worker import main as worker
+worker = importlib.import_module("app.worker.main")
 
-EMAIL = "qa-duty@example.invalid"
+EMAIL = "qa-duty@example.com"
 PASSWORD = "fixture-only-5.2"
 API_KEY = "fixture-project-key"
 DEVICE_TOKEN = "fixture-android-token"
@@ -55,7 +62,9 @@ class Provider:
             self.tokens += 1
             # Signing by the real FcmClient happened before the exchange.
             assert b"assertion=" in request.content
-            return httpx.Response(200, json={"access_token": "synthetic-access", "expires_in": 3600})
+            return httpx.Response(
+                200, json={"access_token": "synthetic-access", "expires_in": 3600}
+            )
         if request.method == "POST" and str(request.url) == FCM_URL:
             assert request.headers["Authorization"] == "Bearer synthetic-access"
             self.messages.append(json.loads(request.content)["message"])
@@ -91,13 +100,12 @@ class Rig:
         async with self.factory() as session:
             alert = await session.get(Alert, alert_id)
             assert alert is not None
-            steps = list(
-                (await session.execute(
-                    select(AlertStep)
-                    .where(AlertStep.alert_id == alert_id)
-                    .order_by(AlertStep.step, AlertStep.id)
-                )).scalars()
+            query = (
+                select(AlertStep)
+                .where(AlertStep.alert_id == alert_id)
+                .order_by(AlertStep.step, AlertStep.id)
             )
+            steps = list((await session.execute(query)).scalars())
             return alert, steps
 
     async def accept(self, alert_id: str) -> dict[str, Any]:
@@ -135,7 +143,10 @@ async def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
         fcm = FcmClient(account, http=httpx.AsyncClient(transport=transport, trust_env=False))
         return dispatch.PushDispatcher(factory, fcm)
 
+    real_http_attempts: list[str] = []
+
     async def forbidden_http(*_args: Any, **_kwargs: Any) -> httpx.Response:
+        real_http_attempts.append("unapproved transport")
         raise AssertionError("real HTTP not permitted in lifecycle test")
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", forbidden_http)
@@ -148,26 +159,45 @@ async def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
 
     try:
         async with factory() as session:
-            session.add(EscalationProfile(
-                id="critical", description="fixture", respects_quiet_hours=False, max_steps=3
-            ))
+            session.add(
+                EscalationProfile(
+                    id="critical", description="fixture", respects_quiet_hours=False, max_steps=3
+                )
+            )
             await session.flush()
             # Step 2 is another actual push and step 3 a call. Both would
             # be due without ACK; an extra pass cannot hide behind a delay.
             for number, channel in enumerate(("push", "push", "call"), 1):
-                session.add(EscalationStepDefinition(
-                    id=f"fixture-step-{number}", profile_id="critical",
-                    step=number, channel=channel, delay_seconds=0, target="current",
-                ))
-            session.add(Project(
-                id="fixture-project-id", name=PROJECT, api_key=API_KEY,
-                is_vip=False, default_profile="critical",
-            ))
+                session.add(
+                    EscalationStepDefinition(
+                        id=f"fixture-step-{number}",
+                        profile_id="critical",
+                        step=number,
+                        channel=channel,
+                        delay_seconds=0,
+                        target="current",
+                    )
+                )
+            session.add(
+                Project(
+                    id="fixture-project-id",
+                    name=PROJECT,
+                    api_key=API_KEY,
+                    is_vip=False,
+                    default_profile="critical",
+                )
+            )
             admin = await auth.register_admin(session, EMAIL, "Synthetic Duty", PASSWORD)
-            session.add(Device(
-                id="fixture-device", admin_id=admin.id, token=DEVICE_TOKEN,
-                platform="android", last_seen_at=now(), is_active=True,
-            ))
+            session.add(
+                Device(
+                    id="fixture-device",
+                    admin_id=admin.id,
+                    token=DEVICE_TOKEN,
+                    platform="android",
+                    last_seen_at=now(),
+                    is_active=True,
+                )
+            )
             await session.commit()
 
         app = create_app()
@@ -188,7 +218,7 @@ async def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
             assert login.status_code == 200, login.text
             headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
             yield Rig(client, factory, provider, headers)
-        assert not provider.unexpected_requests
+        assert not provider.unexpected_requests and not real_http_attempts
     finally:
         await limiter.aclose()
         await engine.dispose()
@@ -234,6 +264,11 @@ async def test_event_dedup_push_ack_and_restart(rig: Rig) -> None:
     persisted, _ = await rig.snapshot(alert_id)
     assert persisted.current_step == 1 and persisted.next_action_at == pushed.next_action_at
 
+    denied = await rig.client.post(f"/api/v1/alerts/{alert_id}/ack")
+    assert denied.status_code == 401
+    unchanged, still_one_step = await rig.snapshot(alert_id)
+    assert unchanged.state == AlertState.NOTIFYING and len(still_one_step) == 1
+
     ack = await rig.accept(alert_id)
     assert ack["state"] == "acked" and ack["acked_by"] == "Synthetic Duty"
     assert ack["stopped"] and ack["acked_at"] is not None
@@ -242,6 +277,13 @@ async def test_event_dedup_push_ack_and_restart(rig: Rig) -> None:
     assert closed.current_step == 1 and closed.acked_by_id is not None
     assert [x.outcome for x in history] == ["delivered", "acked"]
     assert "Synthetic operator ack" in (history[-1].note or "")
+
+    after_ack = await rig.event()
+    assert after_ack.status_code == 202 and after_ack.json()["alert_id"] == alert_id
+    assert after_ack.json()["duplicate"] is True and after_ack.json()["occurrences"] == 4
+    still_closed, still_two_steps = await rig.snapshot(alert_id)
+    assert still_closed.state == AlertState.ACKED and still_closed.next_action_at is None
+    assert len(still_two_steps) == 2
 
     # Fresh worker sessions after ACK must not emit either another push
     # or a later call, even though the next delay was already due.
@@ -315,6 +357,17 @@ async def test_provider_failure_and_ack_stop_retry(rig: Rig) -> None:
 async def test_unknown_resolve_no_incident_or_push(rig: Rig) -> None:
     response = await rig.event(status="resolved", check="unknown")
     assert response.status_code == 404
+    rejected = await rig.client.post(
+        "/api/v1/events",
+        json={
+            "project": PROJECT,
+            "host": "test-host",
+            "check": "unauthorized",
+            "severity": "critical",
+            "summary": "Synthetic forbidden",
+        },
+    )
+    assert rejected.status_code == 401
     assert not rig.provider.messages
     async with rig.factory() as session:
         assert not list((await session.execute(select(Alert))).scalars())
@@ -333,15 +386,22 @@ async def test_resolved_replay_is_silent(rig: Rig) -> None:
     first = await rig.event()
     assert first.status_code == 202
     alert_id = first.json()["alert_id"]
-    for _ in range(2):
+    for index in range(2):
         response = await rig.event(status="resolved")
         assert response.status_code == 202
         assert response.json()["duplicate"] is True
         assert response.json()["alert_id"] == alert_id
+        if index == 0:
+            assert len(rig.provider.messages) == 1
+            assert rig.provider.messages[0]["data"]["type"] == "resolved"
     final, history = await rig.snapshot(alert_id)
     assert final.state == AlertState.RESOLVED and final.next_action_at is None
     assert not history and await worker.poll_once() == 0
     # This is an explicit red regression for duplicate resolution push,
     # not approval to spam. Remove xfail only when the runtime fix lands.
-    if len(rig.provider.messages) != 1:
-        raise DuplicateResolvePush('replayed resolved event sent a duplicate push')
+    assert not rig.provider.unexpected_requests
+    if len(rig.provider.messages) == 2:
+        assert rig.provider.messages[1]["data"]["type"] == "resolved"
+        assert rig.provider.messages[1]["data"]["alert_id"] == alert_id
+        raise DuplicateResolvePush("replayed resolved event sent a duplicate push")
+    assert len(rig.provider.messages) == 1

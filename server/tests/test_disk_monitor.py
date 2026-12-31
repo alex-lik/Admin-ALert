@@ -5,6 +5,7 @@ import io
 import json
 import tempfile
 import unittest
+import urllib.request
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from email.message import Message
@@ -215,6 +216,24 @@ class DiskMonitorTests(unittest.TestCase):
                 HttpsSubmitter(URL, "synthetic-key", opener=opener)(event)
             opener.open.assert_called_once()
         validate_receipt(receipt(event, duplicate=True, occurrences=2), event)
+
+    def test_strict_file_path_and_default_tls_no_proxy_or_redirect(self) -> None:
+        for path in (Path("relative"), Path(CONFIG.path), Path(CONFIG.path) / "bad\nname"):
+            with self.assertRaises(DiskMonitorError):
+                StateFile(path, SCOPE)
+        with patch("app.services.disk_monitor.ssl.create_default_context",
+                   side_effect=OSError("private-cert-path")):
+            with self.assertRaisesRegex(DiskMonitorError, "^https_transport_unavailable$"):
+                HttpsSubmitter(URL, "synthetic-key")
+        submitter = HttpsSubmitter(URL, "synthetic-key")
+        self.assertTrue(any(isinstance(h, urllib.request.HTTPSHandler)
+                            for h in submitter._opener.handlers))
+        self.assertFalse(any(isinstance(h, urllib.request.ProxyHandler) and h.proxies
+                             for h in submitter._opener.handlers))
+        redirect = next(h for h in submitter._opener.handlers
+                        if isinstance(h, urllib.request.HTTPRedirectHandler))
+        self.assertIsNone(redirect.redirect_request(None, None, 302, "redirect", {},
+                                                    "https://other.invalid/"))
 
     def test_cli_default_preview_never_state_or_send(self) -> None:
         args = ["--project", CONFIG.project, "--host", CONFIG.host,

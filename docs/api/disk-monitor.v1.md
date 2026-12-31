@@ -69,3 +69,6 @@ All tests use synthetic samples and mocked HTTP. StateFilesystemTests requires a
 private writable temp directory; run on isolated Linux and Windows. Run full make check
 before merge, and test actual scheduler/permission/real HTTPS against authorized staging,
 not production. Existing source adapters, API contract and desktop agent remain independent.
+
+### Development acceptance (31 Dec 2026)
+Actual 27/27 Python 3.12/Pydantic runtime tests passed: 13 new monitor tests and 14 exact source-adapter regressions, plus six AST parses. Exact modules ran from memory (read-only workspace); prior schema bytes supplied from the exact hosted fixture. The canonical adapter regressions and new disk tests check zero/hysteresis, scoped dedup, invalid mount/status, no raw path, durable pending sequencing, exact typed 202, TLS/no proxy/no redirect, no retry and CLI preview. The physical atomic-file/lock pair is explicitly not run here because no writable temporary directory exists. No actual provider call or live disk monitor installation.

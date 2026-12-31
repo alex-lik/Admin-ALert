@@ -232,6 +232,9 @@ class StateFile:
     """Use an existing, private, local directory. A crashed lock requires manual reconciliation."""
 
     def __init__(self, path: Path, scope: str):
+        if (not path.is_absolute() or not path.name
+                or any(ord(c) < 32 for c in str(path))):
+            raise DiskMonitorError("private_state_file_required")
         self.path = path
         self.scope = scope
         self.lock_path = path.with_name(path.name + ".lock")
@@ -363,10 +366,13 @@ class HttpsSubmitter:
                 or any(ord(c) <= 32 or ord(c) >= 127 for c in api_key)):
             raise DiskMonitorError("missing_or_invalid_api_key")
         self._key = api_key
-        self._opener = opener if opener is not None else urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), _NoRedirect(),
-            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
-        )
+        try:
+            self._opener = opener if opener is not None else urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), _NoRedirect(),
+                urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            )
+        except Exception:  # noqa: BLE001 - TLS configuration errors may include private paths
+            raise DiskMonitorError("https_transport_unavailable") from None
 
     def __call__(self, event: IncomingEvent) -> None:
         request = urllib.request.Request(  # noqa: S310 - exact HTTPS URL validated above

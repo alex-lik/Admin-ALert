@@ -1,7 +1,7 @@
 {
   "name": "admin-alert-client",
   "version": "0.2.0",
-  "main": "expo-router/entry",
+  "main": "index.js",
   "dependencies": {
     "@expo/vector-icons": "^15.0.2",
     "@notifee/react-native": "^9.1.8",

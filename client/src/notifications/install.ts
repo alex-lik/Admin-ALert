@@ -11,6 +11,7 @@
  */
 
 import { Platform } from 'react-native';
+import { subscribeToQuickActions } from './actionHandlers';
 
 import {
   ChannelId,
@@ -62,6 +63,14 @@ export function installPushHandlers(log: Log = () => {}): () => void {
   }
 
   let unsubscribe: (() => void) | undefined;
+  let unsubscribeActions: (() => void) | undefined;
+  if (Platform.OS === 'android') {
+    try {
+      unsubscribeActions = subscribeToQuickActions();
+    } catch {
+      log('обработчик быстрых действий не установлен');
+    }
+  }
 
   // Каналы создаются асинхронно, а подписка должна быть синхронной — иначе
   // сообщение, пришедшее в первые секунды после запуска, пропадёт. Поэтому
@@ -108,5 +117,8 @@ export function installPushHandlers(log: Log = () => {}): () => void {
     log(`FCM не инициализирован: ${error instanceof Error ? error.message : String(error)}`);
   }
 
-  return () => unsubscribe?.();
+  return () => {
+    unsubscribe?.();
+    unsubscribeActions?.();
+  };
 }

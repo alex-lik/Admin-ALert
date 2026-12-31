@@ -51,12 +51,14 @@ async def receive_event(
     """
     project = await resolve_project(session, x_api_key)
 
-    # Ограничение частоты — по API-ключу проекта, а не по IP: источники
-    # стоят за NAT и в Docker-сетях, где все запросы приходят с одного
-    # адреса (задача 2.24).
-    limit = await get_limiter().check(project.api_key)
+    # Только идентификатор уже авторизованного проекта. Смена API-ключа
+    # не сбрасывает квоту, а credential не попадает в Redis или метрики.
+    limiter = get_limiter()
+    limit = await limiter.check(project.id)
+    metrics.ratelimit_checked(degraded=limit.degraded, mode=limit.mode, allowed=limit.allowed)
+    metrics.ratelimit_status(limiter.status())
     if not limit.allowed:
-        metrics.event_rate_limited(limit.degraded)
+        metrics.event_rate_limited()
         return JSONResponse(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             content={

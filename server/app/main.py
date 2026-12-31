@@ -12,9 +12,15 @@ from app.db import dispose_engine
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    # Здесь же — подключение к Redis и прогрев профилей эскалации из БД.
-    yield
-    await dispose_engine()
+    from app.services.ratelimit import close_limiter
+
+    try:
+        yield
+    finally:
+        try:
+            await close_limiter()
+        finally:
+            await dispose_engine()
 
 
 def create_app() -> FastAPI:

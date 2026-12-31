@@ -61,7 +61,33 @@ class Metrics:
             {"status": str(status), "new": "true" if created else "false"},
         )
 
-    def event_rate_limited(self, degraded: bool) -> None:
+    def ratelimit_status(self, state: dict[str, str | bool]) -> None:
+        """Current process-local state only; never attach project or URL labels."""
+        from app.services.ratelimit import MODES
+
+        mode = state.get("mode")
+        if mode not in MODES:
+            return
+        with self._lock:
+            self._gauges["adminalert_ratelimit_degraded"][()] = float(state.get("degraded") is True)
+            self._gauges["adminalert_ratelimit_mode"] = {
+                (("mode", name),): float(name == mode) for name in MODES
+            }
+
+    def ratelimit_checked(self, *, degraded: bool, mode: str, allowed: bool) -> None:
+        """Count both accepted and denied checks; bounded labels only."""
+        from app.services.ratelimit import MODES
+
+        if mode not in MODES:
+            return
+        self.increment(
+            "adminalert_ratelimit_checks_total",
+            {"mode": mode, "outcome": "allowed" if allowed else "denied"},
+        )
+        if degraded:
+            self.increment("adminalert_ratelimit_degraded_total")
+
+    def event_rate_limited(self, degraded: bool = False) -> None:
         """Запрос отклонён по лимиту.
 
         Вызывается именно при отказе, а не на каждом запросе: иначе счётчик
@@ -70,8 +96,9 @@ class Metrics:
         """
         self.increment("adminalert_events_total", {"status": "rate_limited"})
         if degraded:
-            # Отдельный счётчик: Redis не ответил, лимит считается в памяти
-            # процесса и не общий между инстансами.
+            # Compatibility for direct legacy callers. The ingress route now
+            # counts all quota checks via ratelimit_checked and calls this
+            # method without the flag, avoiding double counting.
             self.increment("adminalert_ratelimit_degraded_total")
 
     # ── Шаги эскалации ──

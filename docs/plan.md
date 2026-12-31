@@ -22,7 +22,7 @@ React Native подходит, но критичная часть держитс
 - [x] Выбрать стек сервера: Python (FastAPI) или Django, раз вы в нём сильны. Плюс Postgres (или SQLite на старте) и Redis или таблица задач для таймеров.
 - [x] Решить, как таймеры переживают рестарт: хранить `next_action_at` в БД и опрашивать воркером раз в 5–10 секунд. Это проще и надёжнее in-memory таймеров.
 - [x] Выбрать способ приёма алертов: webhook (Alertmanager, Uptime Kuma, Zabbix, скрипты) в едином JSON-формате.
-- [x] Описать единый формат события: `project`, `host`, `check`, `severity`, `summary`, `runbook_url`, `dedup_key`, `status` (firing/resolved).
+- [x] Описать единый формат события: `project`, `host`, `check`, `severity`, `summary`, `runbook_url`, `dedup_key`, `status` (firing/resolved). Контракт v1 и примеры: [`api/events.md`](api/events.md).
 
 Аккаунты и разрешения (делайте сразу, они занимают время):
 - [ ] Создать проект Firebase (FCM) и ключи сервисного аккаунта.

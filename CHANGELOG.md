@@ -22,6 +22,10 @@
 
 ### Added
 
+Контракт событий (задача 1.6): generated JSON Schema 2020-12 v1 из
+IncomingEvent, 10 синтетических примеров пяти источников и offline drift check
+([docs/API](docs/api/events.md)). Runtime ingest и эскалация не меняются.
+
 Операционка (задачи 2.23, 2.24):
 
 - Метрики в формате Prometheus на `/api/v1/metrics`, без внешней зависимости.

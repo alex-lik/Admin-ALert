@@ -23,6 +23,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -299,6 +300,13 @@ class Alert(TimestampMixin, Base):
     # Сердце таймеров. NULL — таймеров нет (алерт закрыт или ждёт события).
     next_action_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
+    # Explicit transfer authority. Keep the stable ID even if the account is
+    # later removed; routing then fails closed rather than picking a stranger.
+    assigned_admin_id: Mapped[str | None] = mapped_column(String(64))
+    assignment_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    assigned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    assignment_last_delivery_status: Mapped[str | None] = mapped_column(String(32))
+
     acked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     acked_by_id: Mapped[str | None] = mapped_column(ForeignKey("admins.id", ondelete="SET NULL"))
     # До какого момента действует snooze. NULL — snooze не активен.
@@ -339,7 +347,10 @@ class AlertStep(Base):
     )
     target_label: Mapped[str | None] = mapped_column(String(200))
 
-    # delivered | acked | no_answer | busy | failed | skipped
+    # Nullable for pre-transfer history; never manufacture attribution for old rows.
+    assignment_version: Mapped[int | None] = mapped_column(Integer)
+
+    # delivered | accepted | acked | no_answer | busy | failed | skipped
     outcome: Mapped[str] = mapped_column(String(16), nullable=False)
     note: Mapped[str | None] = mapped_column(Text)
 
@@ -349,3 +360,31 @@ class AlertStep(Base):
 
     alert: Mapped["Alert"] = relationship(back_populates="steps")
     target_admin: Mapped["Admin | None"] = relationship()
+
+
+class AlertTransfer(Base):
+    """Append-only accepted assignment receipt; not a delivery receipt."""
+
+    __tablename__ = "alert_transfers"
+    __table_args__ = (
+        UniqueConstraint("alert_id", "request_key", name="uq_alert_transfers_request"),
+        UniqueConstraint("alert_id", "assignment_version", name="uq_alert_transfers_version"),
+        CheckConstraint("assignment_version > 0", name="positive_version"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    alert_id: Mapped[str] = mapped_column(ForeignKey("alerts.id", ondelete="CASCADE"), nullable=False)
+    assignment_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    request_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # IDs are immutable historical identities, independent of later account removal/rename.
+    actor_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    previous_admin_id: Mapped[str | None] = mapped_column(String(64))
+    target_admin_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    target_shift_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    reopened: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    comment: Mapped[str | None] = mapped_column(Text)
+    accepted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

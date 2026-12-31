@@ -433,6 +433,11 @@ async def test_reassign_reopens_acked_alert_over_http(
 
     await client.post(f"/api/v1/alerts/{alert.id}/ack", headers=headers)
     second = await _register(session, "second@utax.top", "Второй", "verysecret123")
+    from datetime import timedelta
+    from app.models import OnCallShift
+    from app.services.alerts import now
+    session.add(OnCallShift(id="shf_api_reassign", admin_id=second.id, role="backup", starts_at=now()-timedelta(minutes=1), ends_at=now()+timedelta(hours=1)))
+    await session.flush()
 
     response = await client.post(
         f"/api/v1/alerts/{alert.id}/reassign",
@@ -444,6 +449,9 @@ async def test_reassign_reopens_acked_alert_over_http(
     body = response.json()
     assert body["reopened"] is True
     assert body["state"] == "notifying"
+    assert body["assigned_admin_id"] == second.id
+    assert body["delivery_status"] == "unconfirmed"
+    assert body["assignment_version"] == 1
 
     detail = await client.get(f"/api/v1/alerts/{alert.id}", headers=headers)
     history = detail.json()["escalation_history"]

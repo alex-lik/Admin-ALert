@@ -1,0 +1,210 @@
+{
+  "version": "v1",
+  "schema_id": "urn:adminalert:incoming-event:v1",
+  "purpose": "Synthetic normalized adapter outputs, not raw source webhooks.",
+  "examples": [
+    {
+      "name": "alertmanager-firing",
+      "source": "alertmanager",
+      "expected_status": "firing",
+      "expected_dedup_key": "fixture-observability:alertmanager:high_cpu:node-demo-01",
+      "event": {
+        "project": "fixture-observability",
+        "host": "node-demo-01",
+        "check": "high_cpu",
+        "severity": "warning",
+        "summary": "CPU above synthetic threshold",
+        "status": "firing",
+        "dedup_key": "fixture-observability:alertmanager:high_cpu:node-demo-01",
+        "runbook_url": "https://runbooks.example.invalid/high-cpu",
+        "occurred_at": "2026-12-01T10:00:00Z",
+        "labels": {
+          "source": "alertmanager",
+          "alertname": "FixtureHighCPU"
+        }
+      }
+    },
+    {
+      "name": "alertmanager-resolved",
+      "source": "alertmanager",
+      "expected_status": "resolved",
+      "expected_dedup_key": "fixture-observability:alertmanager:high_cpu:node-demo-01",
+      "event": {
+        "project": "fixture-observability",
+        "host": "node-demo-01",
+        "check": "high_cpu",
+        "severity": "warning",
+        "summary": "Synthetic CPU recovered",
+        "status": "resolved",
+        "dedup_key": "fixture-observability:alertmanager:high_cpu:node-demo-01",
+        "runbook_url": "https://runbooks.example.invalid/high-cpu",
+        "occurred_at": "2026-12-01T10:10:00Z",
+        "labels": {
+          "source": "alertmanager",
+          "alertname": "FixtureHighCPU"
+        }
+      }
+    },
+    {
+      "name": "uptime-kuma-firing",
+      "source": "uptime-kuma",
+      "expected_status": "firing",
+      "expected_dedup_key": "fixture-kuma:http_probe:web-demo-01",
+      "event": {
+        "project": "fixture-kuma",
+        "host": "web-demo-01",
+        "check": "http_probe",
+        "severity": "critical",
+        "summary": "Synthetic HTTP monitor down",
+        "status": "firing",
+        "runbook_url": "https://runbooks.example.invalid/http-probe",
+        "occurred_at": "2026-12-01T10:00:00Z",
+        "labels": {
+          "source": "uptime-kuma",
+          "monitor": "fixture-http"
+        }
+      }
+    },
+    {
+      "name": "uptime-kuma-resolved",
+      "source": "uptime-kuma",
+      "expected_status": "resolved",
+      "expected_dedup_key": "fixture-kuma:http_probe:web-demo-01",
+      "event": {
+        "project": "fixture-kuma",
+        "host": "web-demo-01",
+        "check": "http_probe",
+        "severity": "critical",
+        "summary": "Synthetic HTTP monitor recovered",
+        "status": "resolved",
+        "runbook_url": "https://runbooks.example.invalid/http-probe",
+        "occurred_at": "2026-12-01T10:10:00Z",
+        "labels": {
+          "source": "uptime-kuma",
+          "monitor": "fixture-http"
+        }
+      }
+    },
+    {
+      "name": "zabbix-firing",
+      "source": "zabbix",
+      "expected_status": "firing",
+      "expected_dedup_key": "fixture-zabbix:zabbix:replication_lag:db-demo-01",
+      "event": {
+        "project": "fixture-zabbix",
+        "host": "db-demo-01",
+        "check": "replication_lag",
+        "severity": "critical",
+        "summary": "Synthetic database replication lag",
+        "status": "firing",
+        "dedup_key": "fixture-zabbix:zabbix:replication_lag:db-demo-01",
+        "runbook_url": "https://runbooks.example.invalid/replication",
+        "occurred_at": "2026-12-01T10:00:00Z",
+        "labels": {
+          "source": "zabbix",
+          "trigger": "fixture-repl"
+        }
+      }
+    },
+    {
+      "name": "zabbix-resolved",
+      "source": "zabbix",
+      "expected_status": "resolved",
+      "expected_dedup_key": "fixture-zabbix:zabbix:replication_lag:db-demo-01",
+      "event": {
+        "project": "fixture-zabbix",
+        "host": "db-demo-01",
+        "check": "replication_lag",
+        "severity": "critical",
+        "summary": "Synthetic replication recovered",
+        "status": "resolved",
+        "dedup_key": "fixture-zabbix:zabbix:replication_lag:db-demo-01",
+        "runbook_url": "https://runbooks.example.invalid/replication",
+        "occurred_at": "2026-12-01T10:10:00Z",
+        "labels": {
+          "source": "zabbix",
+          "trigger": "fixture-repl"
+        }
+      }
+    },
+    {
+      "name": "cron-firing",
+      "source": "cron",
+      "expected_status": "firing",
+      "expected_dedup_key": "fixture-cron:backup_age:batch-demo-01",
+      "event": {
+        "project": "fixture-cron",
+        "host": "batch-demo-01",
+        "check": "backup_age",
+        "severity": "warning",
+        "summary": "Synthetic backup age threshold exceeded",
+        "occurred_at": "2026-12-01T10:00:00Z",
+        "labels": {
+          "source": "cron",
+          "job": "fixture-backup"
+        }
+      }
+    },
+    {
+      "name": "cron-resolved",
+      "source": "cron",
+      "expected_status": "resolved",
+      "expected_dedup_key": "fixture-cron:backup_age:batch-demo-01",
+      "event": {
+        "project": "fixture-cron",
+        "host": "batch-demo-01",
+        "check": "backup_age",
+        "severity": "warning",
+        "summary": "Synthetic backup age recovered",
+        "status": "resolved",
+        "occurred_at": "2026-12-01T10:10:00Z",
+        "labels": {
+          "source": "cron",
+          "job": "fixture-backup"
+        }
+      }
+    },
+    {
+      "name": "desktop-agent-firing",
+      "source": "desktop-agent",
+      "expected_status": "firing",
+      "expected_dedup_key": "fixture-desktop:desktop:disk_space:workstation-demo-01",
+      "event": {
+        "project": "fixture-desktop",
+        "host": "workstation-demo-01",
+        "check": "disk_space",
+        "severity": "critical",
+        "summary": "Synthetic local disk space low",
+        "status": "firing",
+        "dedup_key": "fixture-desktop:desktop:disk_space:workstation-demo-01",
+        "runbook_url": "https://runbooks.example.invalid/disk-space",
+        "occurred_at": "2026-12-01T10:00:00Z",
+        "labels": {
+          "source": "desktop-agent",
+          "volume": "fixture-data"
+        }
+      }
+    },
+    {
+      "name": "desktop-agent-resolved",
+      "source": "desktop-agent",
+      "expected_status": "resolved",
+      "expected_dedup_key": "fixture-desktop:desktop:disk_space:workstation-demo-01",
+      "event": {
+        "project": "fixture-desktop",
+        "host": "workstation-demo-01",
+        "check": "disk_space",
+        "severity": "critical",
+        "summary": "Synthetic disk space recovered",
+        "status": "resolved",
+        "dedup_key": "fixture-desktop:desktop:disk_space:workstation-demo-01",
+        "runbook_url": "https://runbooks.example.invalid/disk-space",
+        "occurred_at": "2026-12-01T10:10:00Z",
+        "labels": {
+          "source": "desktop-agent",
+          "volume": "fixture-data"
+        }
+      }
+    }
+  ]
+}

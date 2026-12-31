@@ -107,5 +107,6 @@ pytest
 
 - [`docs/plan.md`](docs/plan.md) — план с чекбоксами
 - [`docs/architecture.md`](docs/architecture.md) — компоненты и решения
+- [`docs/api/events.md`](docs/api/events.md) — versioned event JSON Schema, normalized examples и проверка дрейфа
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Conventional Commits, ветки, релиз-процесс
 - [`CHANGELOG.md`](CHANGELOG.md) — история релизов

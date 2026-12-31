@@ -27,7 +27,9 @@ class IncomingEvent(BaseModel):
     project: str = Field(description="Идентификатор проекта в системе", examples=["flytaxi"])
     host: str = Field(description="Хост или источник проверки", examples=["db-master-01"])
     check: str = Field(description="Имя проверки", examples=["disk_space", "api_latency"])
-    severity: Severity = Field(description="Уровень: warning игнорирует тихие часы, critical — нет")
+    severity: Severity = Field(
+        description="Уровень: warning учитывает тихие часы, critical — игнорирует их"
+    )
     summary: str = Field(description="Что случилось, человеческим языком", max_length=500)
     status: EventStatus = Field(default=EventStatus.FIRING)
     runbook_url: str | None = Field(default=None, description="Ссылка на инструкцию")

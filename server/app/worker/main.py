@@ -21,9 +21,14 @@ async def poll_once() -> int:
     from app.db import SessionLocal
     from app.services import escalation, oncall, quiet
     from app.services.dispatch import make_dispatcher
+    from app.services.call_admission import DurableCallAdmission
 
     settings = get_settings()
     dispatcher = make_dispatcher(settings)
+    admission = (
+        DurableCallAdmission(SessionLocal, settings.worker_call_min_interval_seconds)
+        if settings.worker_call_min_interval_seconds else None
+    )
     try:
         async with SessionLocal() as session:
             # Расписание поддерживается наперёд: ротация материализуется на
@@ -38,6 +43,7 @@ async def poll_once() -> int:
                 batch_size=settings.worker_batch_size,
                 heartbeat_stale_seconds=settings.heartbeat_stale_seconds,
                 window=quiet.window_from_settings(settings),
+                call_admission=admission,
             )
     finally:
         await dispatcher.aclose()

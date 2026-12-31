@@ -25,3 +25,6 @@
 - [ ] Отправка события на сервер в общем формате (`docs/api/events.md`)
 - [ ] Таймаут без ack → сообщение серверу, чтобы включилась телефонная эскалация
 - [ ] Автозапуск при входе в систему
+
+## Reusable disk monitor candidate (4.11)
+Standalone local probe/preview and explicit opt-in event cycle in [disk-monitor v1](../docs/api/disk-monitor.v1.md). The future desktop agent should reuse the same transition and canonical identity, not independent duplicate notifications. Desktop technology, UI/ack/escalation and 3.26 integration remain open; no autostart or delivery enabled.

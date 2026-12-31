@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from datetime import UTC, datetime
@@ -81,11 +82,11 @@ def _timestamp(value: object) -> datetime | None:
         raise AdapterError("invalid_timestamp")
     try:
         result = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        if result.tzinfo is None:
+            raise ValueError("timezone required")
+        return result.astimezone(UTC)
+    except (ValueError, OverflowError):
         raise AdapterError("invalid_timestamp") from None
-    if result.tzinfo is None:
-        raise AdapterError("invalid_timestamp")
-    return result.astimezone(UTC)
 
 
 def _key(project: str, source: str, instance: str, *identity: str) -> str:
@@ -261,6 +262,13 @@ def _reject_constant(_value: str) -> Any:
     raise AdapterError("nonfinite_json_number")
 
 
+def _finite_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result):
+        raise AdapterError("nonfinite_json_number")
+    return result
+
+
 def parse_payload(raw: bytes) -> object:
     if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_INPUT_BYTES:
         raise AdapterError("input_size")
@@ -269,6 +277,7 @@ def parse_payload(raw: bytes) -> object:
             raw.decode("utf-8"),
             object_pairs_hook=_unique_pairs,
             parse_constant=_reject_constant,
+            parse_float=_finite_float,
         )
     except AdapterError:
         raise

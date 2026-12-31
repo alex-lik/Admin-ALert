@@ -16,6 +16,8 @@
  *   и пока её нет, вход приходится повторять после перезапуска.
  */
 
+import { decodeAlert, decodeOverview, decodeReassignTargets, isAlertId, sameTarget, validatedReceipt, type ScreenAction, type ReassignTarget } from './alertWire';
+
 const DEFAULT_API_URL = 'http://10.0.2.2:8080/api/v1';
 
 export class ApiError extends Error {
@@ -35,10 +37,16 @@ export class ApiError extends Error {
 
 let accessToken: string | null = null;
 let authSessionVersion = 0;
+const authListeners = new Set<() => void>();
+export function subscribeAuthSession(listener: () => void): () => void {
+  authListeners.add(listener);
+  return () => { authListeners.delete(listener); };
+}
 
 export function setAccessToken(token: string | null): void {
   accessToken = token;
   authSessionVersion += 1;
+  for (const listener of authListeners) listener();
 }
 
 export function getAccessToken(): string | null {
@@ -253,6 +261,63 @@ export async function postNotificationAlertAction(
   } finally {
     clearTimeout(timeout);
   }
+}
+
+/** Same session and transport policy as explicit notification actions. Never return stale data. */
+async function alertScreenRequest(path: string, session: number, body?: unknown): Promise<unknown> {
+  if (getNotificationActionSession() !== session || !notificationActionEndpointAllowed()) {
+    throw new ApiError(401, 'Войдите в защищённый сеанс');
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const value = await request<unknown>(path, {
+      method: body === undefined ? 'GET' : 'POST', body, signal: controller.signal, redirect: 'error',
+    });
+    if (controller.signal.aborted || getNotificationActionSession() !== session) {
+      throw new ApiError(401, 'Сеанс изменился');
+    }
+    return value;
+  } catch (error) {
+    // Do not echo proxy pages, response bodies or internal connection URLs.
+    const status = error instanceof ApiError ? error.status : 0;
+    throw new ApiError(status, status === 401 || status === 403
+      ? 'Нет доступа' : status === 404 ? 'Алерт не найден'
+        : status === 409 ? 'Состояние изменилось или действие недоступно'
+          : 'Ответ не подтверждён');
+  } finally { clearTimeout(timeout); }
+}
+
+export async function fetchAlertOverview(session: number) {
+  return decodeOverview(await alertScreenRequest('/alerts?limit=200', session));
+}
+export async function fetchAlertDetail(id: string, session: number) {
+  if (!isAlertId(id)) throw new ApiError(404, 'Алерт не найден');
+  return decodeAlert(await alertScreenRequest('/alerts/' + id, session), id, true);
+}
+export async function fetchReassignTargets(session: number): Promise<ReassignTarget[]> {
+  const [roster, self] = await Promise.all([
+    alertScreenRequest('/oncall/roster', session), alertScreenRequest('/oncall/whoami', session),
+  ]);
+  if (getNotificationActionSession() !== session) throw new ApiError(401, 'Сеанс изменился');
+  return decodeReassignTargets(roster, self);
+}
+
+export async function submitAlertScreenAction(id: string, action: ScreenAction, session: number): Promise<boolean> {
+  if (!isAlertId(id) || getNotificationActionSession() !== session || !action
+      || !['ack', 'snooze-15', 'reassign'].includes(action.kind)) return false;
+  // Never replay an ambiguous mutation. Re-read the exact selected roster entry before transfer.
+  try {
+    if (action.kind === 'reassign') {
+      const fresh = await fetchReassignTargets(session);
+      if (!action.target || !fresh.some((candidate) => sameTarget(candidate, action.target))) return false;
+    }
+    const target = action.kind === 'reassign' ? 'reassign' : action.kind === 'ack' ? 'ack' : 'snooze';
+    const body = action.kind === 'reassign' ? { admin_id: action.target.id }
+      : action.kind === 'ack' ? {} : { minutes: 15 };
+    const receipt = await alertScreenRequest('/alerts/' + id + '/' + target, session, body);
+    return getNotificationActionSession() === session && validatedReceipt(receipt, id, action);
+  } catch { return false; }
 }
 
 /** Собирательный объект для вызовов из компонентов. */

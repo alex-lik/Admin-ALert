@@ -1,0 +1,9 @@
+# 3.21 — alert screen acceptance (draft)
+
+Visor task_mtRLQ-53tS. Candidate on exact PR10 `7f840c3760ec049030e63dfd02f5b4c551bf970a`; owner dev `56c6dffab666b2a63cee3b972c95dba906206616`. No server or notification privilege changes.
+
+- The server already provides authenticated `GET /alerts`, `GET /alerts/{id}`, ACK/Snooze/Reassign POST endpoints, `GET /oncall/roster` and `/oncall/whoami`. The previous screens used demo data and simulated success, and Transfer had no effect.
+- Decode actual snake_case wire, validate exact alert ID, distinguish active/expired/resolved/acked and unknown history labels. List is bounded to 200 with explicit incomplete indicator; server totals not fabricated. Unauthenticated/stale/error responses cannot reveal prior session data.
+- Large in-app project and problem and 64pt ACK/Transfer; explicit roster selection excludes self and gaps/expired shifts, exact target re-read on submit, one in-flight screen mutation. HTTPS or existing dev emulator-only lane; redirect refused, bounded request, current generation. No automatic POST retry; after a receipt or ambiguous result read only the actual state.
+- Existing server reassign implementation records audit and may reopen an ACKED alert; it does not establish a proven delivery or durable ownership assignment. UI does not promise either. Server receipt must match alert and selected target name; request carries exact confirmed roster ID. No automatic local notification clearing from this screen.
+- Offline mock-only test file added next; native device/full-screen launch, focus/lock-screen, large font and accessibility, reassign routing/ownership, secure persistent session, ACK transition server PR6, quick-actions collision and real API staging all remain gates. No real notifications or account credentials. Rollback discard separate PR.

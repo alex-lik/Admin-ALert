@@ -11,9 +11,9 @@
  * создавались.
  */
 
-import { Stack } from 'expo-router';
+import { Stack, router } from 'expo-router';
 import { useCallback, useEffect, useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Platform, StyleSheet, View } from 'react-native';
 
 import { AppText, Badge, Button, Card, Screen, SectionHeader } from '../components/ui';
 import {
@@ -206,7 +206,12 @@ export default function DiagnosticsScreen() {
         <SectionHeader title="Проверки" />
         <View style={styles.actions}>
           <Button label="Повторить проверку" variant="outline" onPress={runDiagnostics} disabled={busy} fullWidth />
-          <Button label="Запросить разрешения" variant="outline" onPress={askPermission} disabled={busy} fullWidth />
+          {Platform.OS === 'android' ? (
+            <Button label="Настроить разрешения по шагам" variant="outline"
+              onPress={() => router.push('/permissions')} disabled={busy} fullWidth />
+          ) : (
+            <Button label="Запросить разрешения" variant="outline" onPress={askPermission} disabled={busy} fullWidth />
+          )}
         </View>
 
         <SectionHeader title="Тестовые алерты" />

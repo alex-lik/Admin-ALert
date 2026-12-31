@@ -42,6 +42,7 @@ export default function RootLayout() {
           <Stack.Screen name="alert/[id]" options={{ title: 'Алерт' }} />
           <Stack.Screen name="settings" options={{ title: 'Настройки' }} />
           <Stack.Screen name="diagnostics" options={{ title: 'Диагностика' }} />
+          <Stack.Screen name="permissions" options={{ title: 'Разрешения Android' }} />
           <Stack.Screen name="login" options={{ title: 'Вход', headerShown: false }} />
         </Stack>
       </View>

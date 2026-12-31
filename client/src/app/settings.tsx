@@ -10,7 +10,7 @@
 
 import { Link, Stack } from 'expo-router';
 import { useState } from 'react';
-import { Pressable, StyleSheet, Switch, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Switch, View } from 'react-native';
 
 import { AppText, Button, Card, Chip, Screen, SectionHeader } from '../components/ui';
 import { TelegramCard } from '../components/TelegramCard';
@@ -127,6 +127,13 @@ export default function SettingsScreen() {
               </AppText>
             </View>
           </View>
+          {Platform.OS === 'android' ? (
+            <Link href="/permissions" asChild>
+              <Pressable accessibilityRole="button" style={styles.diagnosticsButton}>
+                <AppText variant="bodyStrong" color={palette.info}>Настроить разрешения Android</AppText>
+              </Pressable>
+            </Link>
+          ) : null}
           <Link href="/diagnostics" asChild>
             <Pressable
               accessibilityRole="button"

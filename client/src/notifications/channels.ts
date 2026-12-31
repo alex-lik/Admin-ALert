@@ -23,6 +23,8 @@ import notifee, {
   type AndroidChannel,
   type TimestampTrigger,
 } from '@notifee/react-native';
+import { Platform } from 'react-native';
+import { quickAlertActions } from './actionRuntime';
 
 /** Идентификаторы каналов. Должны совпадать с профилями эскалации на сервере. */
 export const ChannelId = {
@@ -222,6 +224,9 @@ export async function displayAlertNotification(params: {
   const isCritical = params.channel !== ChannelId.warning;
   const occurrences = params.occurrences ?? 1;
   const suffix = occurrences > 1 ? ` (повтор ${occurrences})` : '';
+  const actionStamp = Platform.OS === 'android'
+    ? quickAlertActions.bind(params.alertId, params.resolved === true)
+    : null;
 
   await notifee.displayNotification({
     // Отдельный id для «устранено»: тот же alertId перезаписал бы зелёное
@@ -241,8 +246,16 @@ export async function displayAlertNotification(params: {
       color: params.resolved ? '#2E7D32' : '#FF2D2D',
       visibility: AndroidVisibility.PUBLIC,
       groupId: params.resolved ? undefined : 'alerts',
+      actions: actionStamp ? [
+        { title: 'Принял', pressAction: { id: 'ack' } },
+        { title: 'Отложить 15 мин', pressAction: { id: 'snooze-15' } },
+      ] : undefined,
     },
-    data: { alertId: params.alertId, type: params.resolved ? 'resolved' : 'alert' },
+    data: {
+      alertId: params.alertId,
+      type: params.resolved ? 'resolved' : 'alert',
+      ...(actionStamp ? { actionStamp } : {}),
+    },
   });
 
   return `показано в канале ${params.channel}`;

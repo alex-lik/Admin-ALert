@@ -34,9 +34,11 @@ export class ApiError extends Error {
 }
 
 let accessToken: string | null = null;
+let authSessionVersion = 0;
 
 export function setAccessToken(token: string | null): void {
   accessToken = token;
+  authSessionVersion += 1;
 }
 
 export function getAccessToken(): string | null {
@@ -49,7 +51,7 @@ function apiBase(): string {
 
 async function request<T>(
   path: string,
-  init: { method?: string; body?: unknown; auth?: boolean } = {},
+  init: { method?: string; body?: unknown; auth?: boolean; signal?: AbortSignal; redirect?: 'error' } = {},
 ): Promise<T> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (init.auth !== false && accessToken) {
@@ -62,6 +64,8 @@ async function request<T>(
       method: init.method ?? 'GET',
       headers,
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      ...(init.signal ? { signal: init.signal } : {}),
+      ...(init.redirect ? { redirect: init.redirect } : {}),
     });
   } catch (error) {
     // Сеть, DNS, сервер не поднят — всё это для пользователя одно и то же
@@ -189,6 +193,66 @@ export async function fetchAlerts(params: {
   }
   const suffix = query.toString();
   return request<AlertListResponse>(`/alerts${suffix ? `?${suffix}` : ''}`);
+}
+
+/** An opaque process-local auth generation, never included in a notification. */
+export function getNotificationActionSession(): number | null {
+  return accessToken ? authSessionVersion : null;
+}
+
+function notificationActionEndpointAllowed(): boolean {
+  try {
+    const url = new URL(apiBase());
+    if (url.username || url.password || url.search || url.hash || !url.pathname.endsWith('/api/v1')) {
+      return false;
+    }
+    // No bearer token over an unencrypted real endpoint. Preserve the explicit
+    // emulator-only development lane used by the existing app.
+    return url.protocol === 'https:'
+      || (typeof __DEV__ !== 'undefined' && __DEV__ && url.protocol === 'http:'
+        && ['10.0.2.2', '127.0.0.1', 'localhost'].includes(url.hostname));
+  } catch {
+    return false;
+  }
+}
+
+/** One explicit push action, no automatic retry or optimistic local success. */
+export async function postNotificationAlertAction(
+  alertId: string,
+  action: 'ack' | 'snooze-15',
+  sessionVersion: number,
+): Promise<boolean> {
+  const currentSession = getNotificationActionSession();
+  if (currentSession === null || !/^alt_[a-f0-9]{16}$/.test(alertId)
+      || (action !== 'ack' && action !== 'snooze-15')
+      || currentSession !== sessionVersion
+      || !notificationActionEndpointAllowed()) {
+    return false;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const receipt = await request<unknown>(`/alerts/${alertId}/${action === 'ack' ? 'ack' : 'snooze'}`, {
+      method: 'POST',
+      body: action === 'ack' ? {} : { minutes: 15 },
+      signal: controller.signal,
+      redirect: 'error',
+    });
+    if (controller.signal.aborted || getNotificationActionSession() !== sessionVersion
+        || !receipt || typeof receipt !== 'object') return false;
+    const value = receipt as Record<string, unknown>;
+    if (value.alert_id !== alertId) return false;
+    const timestamp = action === 'ack' ? value.acked_at : value.snoozed_until;
+    if (typeof timestamp !== 'string' || !Number.isFinite(Date.parse(timestamp))) return false;
+    return action === 'ack' ? value.state === 'acked' : value.minutes === 15;
+  } catch {
+    // The server might already have committed a lost response. Do not retry,
+    // clear the alert or leak bearer/response details to background logs.
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 /** Собирательный объект для вызовов из компонентов. */

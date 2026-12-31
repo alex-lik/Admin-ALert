@@ -22,6 +22,8 @@
 
 ### Added
 
+- Опциональный локальный disk monitor (4.11): dry-run, точный volume/threshold, canonical transition, pending before opt-in HTTPS, no automatic replay. См. [документацию](docs/api/disk-monitor.v1.md); Windows/staging и desktop интеграция отдельно.
+
 Контракт событий (задача 1.6): generated JSON Schema 2020-12 v1 из
 IncomingEvent, 10 синтетических примеров пяти источников и offline drift check
 ([docs/API](docs/api/events.md)). Runtime ingest и эскалация не меняются.

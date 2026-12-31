@@ -7,7 +7,7 @@
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.models.enums import AlertState, Severity
 
@@ -46,6 +46,7 @@ class AlertStepOut(BaseModel):
     at: datetime
     outcome: str
     note: str | None = None
+    assignment_version: int | None = None
 
 
 class AlertBrief(BaseModel):
@@ -70,6 +71,11 @@ class AlertBrief(BaseModel):
     next_action_at: datetime | None = None
     acked_at: datetime | None = None
     acked_by: str | None = None
+    assigned_admin_id: str | None = None
+    assignment_version: int = 0
+    assigned_at: datetime | None = None
+    assignment_last_delivery_status: str | None = None
+    assignment_acknowledged: bool = False
 
 
 class AlertDetail(AlertBrief):
@@ -99,8 +105,34 @@ class SnoozeRequest(BaseModel):
 
 
 class ReassignRequest(BaseModel):
-    admin_id: str
+    admin_id: str = Field(min_length=1, max_length=64)
     comment: str | None = Field(default=None, max_length=500)
+    request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._:-]{16,128}$")
+    expected_version: int | None = Field(default=None, ge=0, strict=True)
+
+    @model_validator(mode="after")
+    def paired_request(self) -> "ReassignRequest":
+        if (self.request_id is None) != (self.expected_version is None):
+            raise ValueError("request_id and expected_version must be supplied together")
+        return self
+
+
+class ReassignResponse(BaseModel):
+    transfer_id: str
+    alert_id: str
+    assignment_version: int
+    assigned_admin_id: str
+    previous_admin_id: str | None = None
+    actor_id: str
+    state: AlertState
+    current_state: AlertState
+    reassigned_to: str
+    reassigned_by: str
+    reopened: bool
+    comment: str | None = None
+    accepted_at: datetime
+    replayed: bool
+    delivery_status: str = "unconfirmed"
 
 
 class AckResponse(BaseModel):

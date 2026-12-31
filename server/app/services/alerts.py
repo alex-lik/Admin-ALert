@@ -1,5 +1,8 @@
 """Логика алертов: приём событий, дедупликация, переходы состояний (2.3–2.6, 2.14)."""
 
+import hashlib
+import json
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -11,11 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models.entities import (
+    Admin,
     Alert,
     AlertStep,
+    AlertTransfer,
     Check,
     EscalationStepDefinition,
     Host,
+    OnCallShift,
     Project,
 )
 from app.models.enums import AlertState, Severity, can_transition
@@ -348,6 +354,43 @@ async def transition(
     return alert
 
 
+class ReassignDenied(AlertError):
+    """Authenticated actor/target is not permitted to transfer this alert."""
+
+
+class ReassignTargetMissing(AlertError):
+    """Target identity does not exist."""
+
+
+async def lock_alert_for_mutation(session: AsyncSession, alert: Alert) -> Alert:
+    """Project→alert order shared with ingest/resolve; re-read after the lock."""
+    project_id, alert_id = alert.project_id, alert.id
+    await _lock_ingest_project(session, project_id)
+    locked = (
+        await session.execute(
+            select(Alert)
+            .where(Alert.id == alert_id, Alert.project_id == project_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if locked is None:
+        raise AlertError("Алерт не найден")
+    return locked
+
+
+async def _require_assignment_actor(session: AsyncSession, alert: Alert, actor_id: str | None) -> None:
+    if alert.assigned_admin_id is None:
+        return
+    if alert.assigned_admin_id != actor_id:
+        raise ReassignDenied("Действие доступно только назначенному администратору")
+    owner = (await session.execute(
+        select(Admin).where(Admin.id == actor_id).with_for_update().execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+    if owner is None or not owner.is_active or owner.role != "admin":
+        raise ReassignDenied("Назначенный администратор недоступен")
+
+
 async def ack_alert(
     session: AsyncSession,
     alert: Alert,
@@ -359,8 +402,14 @@ async def ack_alert(
 
     Возвращает список того, что остановлено, — клиенту есть что показать.
     """
-    if AlertState(alert.state) is AlertState.RESOLVED:
-        raise AlertError("алерт уже устранён")
+    alert = await lock_alert_for_mutation(session, alert)
+    await _require_assignment_actor(session, alert, admin_id)
+    if AlertState(alert.state) in (AlertState.RESOLVED, AlertState.EXPIRED):
+        raise AlertError("алерт уже закрыт")
+    if alert.assigned_admin_id is not None and AlertState(alert.state) is AlertState.ACKED:
+        if alert.acked_by_id == admin_id:
+            return []
+        raise ReassignDenied("Алерт уже подтверждён")
 
     stopped: list[str] = []
 
@@ -395,6 +444,7 @@ async def ack_alert(
             target_admin_id=admin_id,
             target_label=admin_name,
             outcome="acked",
+            assignment_version=alert.assignment_version or None,
             note=note,
         )
     )
@@ -402,7 +452,7 @@ async def ack_alert(
     return stopped
 
 
-async def snooze_alert(session: AsyncSession, alert: Alert, minutes: int) -> datetime:
+async def snooze_alert(session: AsyncSession, alert: Alert, minutes: int, *, admin_id: str | None = None) -> datetime:
     """Отложить эскалацию.
 
     Ограничения намеренно жёсткие (задача 2.14): иначе дежурный откладывает
@@ -410,6 +460,12 @@ async def snooze_alert(session: AsyncSession, alert: Alert, minutes: int) -> dat
     за раз и не чаще 2 раз в час на алерт — второе считается по записям
     аудита, отдельный счётчик не нужен.
     """
+    alert = await lock_alert_for_mutation(session, alert)
+    await _require_assignment_actor(session, alert, admin_id)
+    if alert.assigned_admin_id is not None and AlertState(alert.state) in (
+        AlertState.RESOLVED, AlertState.EXPIRED, AlertState.ACKED,
+    ):
+        raise AlertError("Алерт не активен")
     if AlertState(alert.state) is AlertState.RESOLVED:
         raise AlertError("алерт уже устранён")
 
@@ -441,6 +497,7 @@ async def snooze_alert(session: AsyncSession, alert: Alert, minutes: int) -> dat
             alert_id=alert.id,
             step=alert.current_step,
             channel="snooze",
+            assignment_version=alert.assignment_version or None,
             target_label="дежурный",
             outcome="delivered",
             note=f"Отложено на {minutes} мин",
@@ -482,52 +539,157 @@ async def resolve_alert_result(session: AsyncSession, alert: Alert) -> tuple[Ale
     return await transition(session, locked, AlertState.RESOLVED), True
 
 
-async def reassign_alert(
-    session: AsyncSession,
-    alert: Alert,
-    target_admin_id: str,
-    target_admin_name: str,
-    by_admin_name: str,
-    comment: str | None = None,
-) -> bool:
-    """Передать алерт другому админу.
+@dataclass(frozen=True)
+class TransferReceipt:
+    transfer_id: str
+    alert_id: str
+    assignment_version: int
+    assigned_admin_id: str
+    previous_admin_id: str | None
+    actor_id: str
+    state: str
+    current_state: str
+    reassigned_to: str
+    reassigned_by: str
+    reopened: bool
+    comment: str | None
+    accepted_at: datetime
+    replayed: bool
+    delivery_status: str = "unconfirmed"
 
-    Возвращает True, если алерт был переоткрыт. Переоткрытие нужно только
-    для подтверждённого алерта: чужое подтверждение новый владелец не видел,
-    поэтому должен подтвердить сам. Таймеры и шаг при этом не трогаем —
-    эскалация продолжается с того же места, меняется только владелец.
 
-    Передача пишется в аудит каналом `reassign`: иначе теряется ответ на
-    вопрос «кому сейчас принадлежит алерт».
-    """
-    if AlertState(alert.state) is AlertState.RESOLVED:
-        raise AlertError("алерт уже устранён")
+def _digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
 
-    reopened = False
-    if AlertState(alert.state) is AlertState.ACKED:
-        alert.acked_at = None
-        alert.acked_by_id = None
-        await transition(session, alert, AlertState.NOTIFYING)
-        reopened = True
 
-    note = f"Передан {target_admin_name} ({by_admin_name})"
-    if comment:
-        note = f"{note}. {comment}"
-
-    session.add(
-        AlertStep(
-            id=new_id("stp"),
-            alert_id=alert.id,
-            step=alert.current_step,
-            channel="reassign",
-            target_admin_id=target_admin_id,
-            target_label=target_admin_name,
-            outcome="delivered",
-            note=note,
+def _transfer_keys(
+    actor_id: str, target_id: str, comment: str | None, request_id: str | None,
+    expected_version: int | None,
+) -> tuple[str, str]:
+    if request_id is None and expected_version is None:
+        # Old clients had no idempotency key. One semantic request per alert is
+        # sticky: a lost response cannot silently move ownership back later.
+        return _digest(["legacy", actor_id, target_id, comment]), _digest(
+            [actor_id, target_id, comment, None]
         )
+    if (
+        not isinstance(request_id, str) or re.fullmatch(r"[A-Za-z0-9._:-]{16,128}", request_id) is None
+        or type(expected_version) is not int or expected_version < 0
+    ):
+        raise AlertInputError("request_id и expected_version требуются вместе")
+    return _digest(["explicit", request_id]), _digest([actor_id, target_id, comment, expected_version])
+
+
+def _receipt(row: AlertTransfer, alert: Alert, *, replayed: bool) -> TransferReceipt:
+    return TransferReceipt(
+        transfer_id=row.id, alert_id=row.alert_id, assignment_version=row.assignment_version,
+        assigned_admin_id=row.target_admin_id, previous_admin_id=row.previous_admin_id,
+        actor_id=row.actor_id, state=row.state, current_state=str(alert.state),
+        reassigned_to=row.target_name, reassigned_by=row.actor_name, reopened=row.reopened,
+        comment=row.comment, accepted_at=coerce_aware(row.accepted_at), replayed=replayed,
     )
+
+
+async def reassign_alert(
+    session: AsyncSession, alert: Alert, *, actor_id: str, target_id: str,
+    comment: str | None = None, request_id: str | None = None,
+    expected_version: int | None = None,
+) -> TransferReceipt:
+    """Record exactly one transfer and restart the target's own escalation cycle.
+
+    This service uses the existing global active admin model. It grants no
+    project membership or role. Once assigned, only that owner may transfer
+    onward/ack/snooze; removal/disable requires explicit operator reconciliation.
+    Roster is checked and locked at acceptance; later roster changes cannot
+    silently replace a durable assignment.
+    """
+    if not actor_id or not target_id or actor_id == target_id:
+        raise ReassignDenied("Нельзя передать алерт самому себе или без идентификатора")
+    request_key, request_hash = _transfer_keys(actor_id, target_id, comment, request_id, expected_version)
+    alert = await lock_alert_for_mutation(session, alert)
+    people = (await session.execute(
+        select(Admin).where(Admin.id.in_((actor_id, target_id))).order_by(Admin.id)
+        .with_for_update().execution_options(populate_existing=True)
+    )).scalars().all()
+    by_id = {person.id: person for person in people}
+    actor, target = by_id.get(actor_id), by_id.get(target_id)
+    if actor is None or not actor.is_active or actor.role != "admin":
+        raise ReassignDenied("Нет права передачи")
+    if AlertState(alert.state) in (AlertState.RESOLVED, AlertState.EXPIRED):
+        raise AlertError("Алерт уже закрыт")
+
+    prior = (await session.execute(
+        select(AlertTransfer).where(AlertTransfer.alert_id == alert.id, AlertTransfer.request_key == request_key)
+    )).scalar_one_or_none()
+    if prior is not None:
+        if prior.request_hash != request_hash:
+            raise AlertError("Ключ передачи уже использован с другими данными")
+        if prior.assignment_version != alert.assignment_version or alert.assigned_admin_id != prior.target_admin_id:
+            raise AlertError("Передача уже была принята; текущее назначение изменилось")
+        return _receipt(prior, alert, replayed=True)
+
+    if expected_version is not None and expected_version != alert.assignment_version:
+        raise AlertError("Версия назначения изменилась")
+    if alert.assigned_admin_id is not None and actor_id != alert.assigned_admin_id:
+        raise ReassignDenied("Передача доступна только назначенному администратору")
+    if (
+        alert.assigned_admin_id is None and AlertState(alert.state) is AlertState.ACKED
+        and alert.acked_by_id is not None and alert.acked_by_id != actor_id
+    ):
+        raise ReassignDenied("Алерт подтверждён другим администратором")
+    if target is None:
+        raise ReassignTargetMissing("Админ не найден")
+    if not target.is_active or target.role != "admin":
+        raise ReassignDenied("Целевой администратор недоступен")
+
+    moment = now()
+    shifts = (await session.execute(
+        select(OnCallShift).where(
+            OnCallShift.role.in_(("primary", "backup")),
+            OnCallShift.starts_at <= moment, OnCallShift.ends_at > moment,
+        ).order_by(OnCallShift.id).with_for_update().execution_options(populate_existing=True)
+    )).scalars().all()
+    # Refuse ambiguous overlapping roles, even if one row happens to match.
+    valid = [
+        shift for shift in shifts
+        if shift.admin_id == target_id and sum(s.role == shift.role for s in shifts) == 1
+        and coerce_aware(shift.ends_at) > now()
+    ]
+    if not valid:
+        raise ReassignDenied("Цель не является однозначным действующим дежурным")
+    shift = next((item for item in valid if item.role == "primary"), valid[0])
+    previous = alert.assigned_admin_id
+    reopened = AlertState(alert.state) is AlertState.ACKED
+
+    alert.assigned_admin_id = target_id
+    alert.assignment_version += 1
+    alert.assigned_at = moment
+    alert.assignment_last_delivery_status = "unconfirmed"
+    alert.current_step = 0
+    alert.acked_at = None
+    alert.acked_by_id = None
+    alert.snoozed_until = None
+    if reopened:
+        await transition(session, alert, AlertState.NOTIFYING, next_action_at=moment)
+    else:
+        alert.next_action_at = moment
+
+    row = AlertTransfer(
+        id=new_id("trf"), alert_id=alert.id, assignment_version=alert.assignment_version,
+        request_key=request_key, request_hash=request_hash, actor_id=actor_id,
+        actor_name=actor.name, previous_admin_id=previous, target_admin_id=target_id,
+        target_name=target.name, target_shift_id=shift.id, state=str(alert.state), reopened=reopened,
+        comment=comment, accepted_at=moment,
+    )
+    session.add(row)
+    session.add(AlertStep(
+        id=new_id("stp"), alert_id=alert.id, step=0, channel="reassign",
+        assignment_version=alert.assignment_version, target_admin_id=target_id,
+        target_label=target.name, outcome="accepted",
+        note="Назначение принято; доставка не подтверждена",
+    ))
     await session.flush()
-    return reopened
+    return _receipt(row, alert, replayed=False)
 
 
 # ───────────────────────────── Выборка ─────────────────────────────

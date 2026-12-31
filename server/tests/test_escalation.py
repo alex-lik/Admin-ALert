@@ -587,14 +587,20 @@ async def test_reassign_reopens_acked_alert(session: AsyncSession, project: Proj
     await ack_alert(session, alert, admin.id, admin.name)
 
     second = await register_admin(session, "second@utax.top", "Второй", "verysecret123")
-    reopened = await reassign_alert(session, alert, second.id, second.name, admin.name, "ты ближе")
+    from app.models import OnCallShift
+    session.add(OnCallShift(id="shf_reassign", admin_id=second.id, role="backup", starts_at=now()-timedelta(minutes=1), ends_at=now()+timedelta(hours=1)))
+    await session.flush()
+    receipt = await reassign_alert(session, alert, actor_id=admin.id, target_id=second.id, comment="ты ближе")
 
-    assert reopened is True
+    assert receipt.reopened is True
     assert alert.state == AlertState.NOTIFYING
     assert alert.acked_at is None
     assert alert.acked_by_id is None
-    # Таймеры и шаг не тронуты: эскалация продолжается с того же места.
+    # Explicit reassignment must restart with a due cycle for its new owner.
     assert alert.current_step == 0
+    assert alert.next_action_at is not None
+    assert alert.assigned_admin_id == second.id
+    assert alert.assignment_version == 1
 
 
 async def test_reassign_is_audited(session: AsyncSession, project: Project, admin) -> None:
@@ -605,7 +611,10 @@ async def test_reassign_is_audited(session: AsyncSession, project: Project, admi
 
     alert = await make_due_alert(session, project)
     second = await register_admin(session, "second@utax.top", "Второй", "verysecret123")
-    await reassign_alert(session, alert, second.id, second.name, admin.name)
+    from app.models import OnCallShift
+    session.add(OnCallShift(id="shf_reassign", admin_id=second.id, role="backup", starts_at=now()-timedelta(minutes=1), ends_at=now()+timedelta(hours=1)))
+    await session.flush()
+    await reassign_alert(session, alert, actor_id=admin.id, target_id=second.id)
 
     steps = (
         (
@@ -621,6 +630,8 @@ async def test_reassign_is_audited(session: AsyncSession, project: Project, admi
 
     assert len(steps) == 1
     assert steps[0].target_admin_id == second.id
+    assert steps[0].outcome == "accepted"
+    assert steps[0].assignment_version == 1
 
 
 async def test_reassign_resolved_is_rejected(
@@ -633,7 +644,7 @@ async def test_reassign_resolved_is_rejected(
 
     second = await register_admin(session, "second@utax.top", "Второй", "verysecret123")
     with pytest.raises(AlertError):
-        await reassign_alert(session, alert, second.id, second.name, admin.name)
+        await reassign_alert(session, alert, actor_id=admin.id, target_id=second.id)
 
 
 # ───────────────────────────── Список ─────────────────────────────

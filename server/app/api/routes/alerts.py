@@ -1,6 +1,7 @@
 """HTTP-слой алертов: список, карточка, ack / snooze / reassign (задачи 2.14, 3.2)."""
 
 import logging
+from dataclasses import asdict
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Path, Query, status
@@ -20,6 +21,7 @@ from app.schemas.alerts import (
     HostOut,
     ProjectOut,
     ReassignRequest,
+    ReassignResponse,
     SnoozeRequest,
 )
 from app.services import alerts as alerts_service
@@ -68,6 +70,11 @@ def _to_brief(alert: Alert) -> AlertBrief:
         next_action_at=alert.next_action_at,
         acked_at=alert.acked_at,
         acked_by=alert.acked_by.name if alert.acked_by else None,
+        assigned_admin_id=alert.assigned_admin_id,
+        assignment_version=alert.assignment_version,
+        assigned_at=alert.assigned_at,
+        assignment_last_delivery_status=alert.assignment_last_delivery_status,
+        assignment_acknowledged=alert.assigned_admin_id is not None and alert.acked_by_id == alert.assigned_admin_id and alert.state == AlertState.ACKED,
     )
 
 
@@ -116,6 +123,7 @@ async def get_alert_route(
                 at=step.created_at,
                 outcome=step.outcome,
                 note=step.note,
+                assignment_version=step.assignment_version,
             )
             for step in alert.steps
         ],
@@ -136,28 +144,27 @@ async def ack_alert_route(
         stopped = await alerts_service.ack_alert(
             session, alert, admin.id, admin.name, comment=payload.comment if payload else None
         )
+    except alerts_service.ReassignDenied as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except alerts_service.AlertIngestBusy as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Попробуйте перечитать состояние") from exc
     except alerts_service.AlertError as exc:
+        await session.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
-    # Коммит обязателен. Без него сессия закрывается с откатом: ack
-    # возвращается успешным, а в базе остаётся triggered — эскалация
-    # продолжалась бы, и дежурный получил бы второй звонок по уже
-    # подтверждённому алерту.
-    await session.commit()
-    await session.refresh(alert)
-
-    # acked_at проставляется внутри ack_alert. None здесь означал бы, что
-    # сервис вернул acked, но не записал время — это баг, а не пустое поле.
-    if alert.acked_at is None:  # pragma: no cover - защита от регрессии
+    # Snapshot the exact committed action under the lock. A later transfer
+    # must not rewrite this receipt into a different state after commit.
+    if alert.acked_at is None:
+        await session.rollback()
         raise HTTPException(status_code=500, detail="ack не записал acked_at")
-
-    return AckResponse(
-        alert_id=alert.id,
-        state=alert.state,
-        acked_at=alert.acked_at,
-        acked_by=admin.name,
-        stopped=stopped,
+    receipt = AckResponse(
+        alert_id=alert.id, state=alert.state, acked_at=alert.acked_at,
+        acked_by=admin.name, stopped=stopped,
     )
+    await session.commit()
+    return receipt
 
 
 @router.post("/{alert_id}/snooze")
@@ -171,8 +178,15 @@ async def snooze_alert_route(
     alert = await _load_alert(session, alert_id)
 
     try:
-        until = await alerts_service.snooze_alert(session, alert, payload.minutes)
+        until = await alerts_service.snooze_alert(session, alert, payload.minutes, admin_id=admin.id)
+    except alerts_service.ReassignDenied as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except alerts_service.AlertIngestBusy as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Попробуйте перечитать состояние") from exc
     except alerts_service.AlertError as exc:
+        await session.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     await session.commit()
@@ -184,44 +198,36 @@ async def snooze_alert_route(
     }
 
 
-@router.post("/{alert_id}/reassign")
+@router.post("/{alert_id}/reassign", response_model=ReassignResponse)
 async def reassign_alert_route(
     session: SessionDep,
     admin: CurrentAdmin,
     alert_id: Annotated[str, Path()],
     payload: ReassignRequest,
-) -> dict[str, object]:
-    """Передать алерт другому админу.
-
-    Подтверждённый алерт при передаче переоткрывается: чужое подтверждение
-    новый владелец не видел и должен подтвердить сам. Таймеры и шаг при этом
-    не трогаются — эскалация продолжается с того же места.
-    """
-    from app.services import auth as auth_service
-
+) -> ReassignResponse:
+    """Persist assignment and acceptance receipt; no direct provider send."""
     alert = await _load_alert(session, alert_id)
-
-    target = await auth_service.get_admin_by_id(session, payload.admin_id)
-    if target is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Админ не найден")
-
     try:
-        reopened = await alerts_service.reassign_alert(
-            session, alert, target.id, target.name, admin.name, payload.comment
+        receipt = await alerts_service.reassign_alert(
+            session, alert, actor_id=admin.id, target_id=payload.admin_id,
+            comment=payload.comment, request_id=payload.request_id,
+            expected_version=payload.expected_version,
         )
+    except alerts_service.ReassignTargetMissing as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except alerts_service.ReassignDenied as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except alerts_service.AlertIngestBusy as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Попробуйте перечитать состояние") from exc
     except alerts_service.AlertError as exc:
+        await session.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     await session.commit()
-
-    return {
-        "alert_id": alert.id,
-        "state": alert.state,
-        "reassigned_to": target.name,
-        "reassigned_by": admin.name,
-        "reopened": reopened,
-        "comment": payload.comment,
-    }
+    return ReassignResponse(**asdict(receipt))
 
 
 @router.post("/{alert_id}/resolve")

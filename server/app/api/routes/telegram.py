@@ -169,7 +169,7 @@ async def _do_snooze(
     # от клиента, и подделав запрос, можно было бы выпросить откладывание на
     # любой срок. Лимит всё равно проверяется в snooze_alert, но доверять
     # тому, что нарисовано на кнопке, не стоит.
-    until = await alerts_service.snooze_alert(session, alert, SNOOZE_MINUTES)
+    until = await alerts_service.snooze_alert(session, alert, SNOOZE_MINUTES, admin_id=admin.id if admin else None)
     await session.commit()
 
     stamp = until.strftime("%H:%M")

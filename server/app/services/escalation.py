@@ -140,6 +140,24 @@ async def resolve_target(session: AsyncSession, target: str, at: datetime) -> Ta
     return Target(fallback.id, f"{fallback.name} ({reason})", fallback.timezone)
 
 
+async def resolve_alert_target(session: AsyncSession, alert: Alert, policy: str, at: datetime) -> Target:
+    """A committed explicit assignment overrides every profile/roster target.
+
+    A disabled or removed assigned account does not broaden delivery to other
+    people. The worker records a visible failure and the existing finite
+    escalation policy proceeds. Recovery requires explicit reconciliation.
+    """
+    if alert.assigned_admin_id is None:
+        return await resolve_target(session, policy, at)
+    admin = (await session.execute(
+        select(Admin).where(Admin.id == alert.assigned_admin_id)
+        .with_for_update().execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+    if admin is None or not admin.is_active or admin.role != "admin":
+        return Target(None, "назначенный администратор недоступен")
+    return Target(admin.id, f"Назначен ({admin.name})", admin.timezone)
+
+
 async def why_fallback(session: AsyncSession, role: str) -> str:
     """Почему шаг ушёл во фолбэк: расписания нет или в нём дыра."""
     in_role = (
@@ -274,10 +292,11 @@ async def process_due_alert(
             selectinload(Alert.check),
         )
     )
-    if call_admission is not None and session.get_bind().dialect.name == "postgresql":
-        # Each due row is rechecked under its own lock. A previous alert's
-        # commit released the outer batch lock; do not use stale identity data.
-        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    stmt = stmt.execution_options(populate_existing=True)
+    if session.get_bind().dialect.name == "postgresql":
+        # Re-read every due row under its own lock. A transfer commits under
+        # the same alert lock, so the next send cannot use an older assignee.
+        stmt = stmt.with_for_update()
     result = await session.execute(stmt)
     alert = result.scalar_one_or_none()
     if alert is None:
@@ -310,7 +329,8 @@ async def process_due_alert(
         await session.commit()
         return "expired"
 
-    target = await resolve_target(session, current.target, moment)
+    target = await resolve_alert_target(session, alert, current.target, moment)
+    unavailable_assignment = alert.assigned_admin_id is not None and target.admin_id is None
 
     # Читаем флаг ДО отправки: диспетчер открывает свои сессии и может
     # инвалидировать связи этого объекта, а ленивая загрузка на AsyncSession
@@ -320,7 +340,7 @@ async def process_due_alert(
 
     # Тихие часы (задача 2.13). Проверяем до выполнения шага и только для
     # профилей, которые их уважают: critical идёт в ночь как обычно.
-    if respects_quiet_hours and window.is_quiet(moment, target.timezone):
+    if not unavailable_assignment and respects_quiet_hours and window.is_quiet(moment, target.timezone):
         until = window.ends_at(moment, target.timezone)
         alert.next_action_at = until
         await session.commit()
@@ -336,7 +356,7 @@ async def process_due_alert(
     # Opt-in durable pacing before a call attempt. Do not advance or drop
     # a deferred alert: its original step remains due for later processing.
     # The separate gate transaction has committed before an allowed send.
-    if current.channel == "call" and call_admission is not None:
+    if current.channel == "call" and call_admission is not None and not unavailable_assignment:
         reason = "capacity"
         try:
             decision = await call_admission.reserve()
@@ -358,7 +378,9 @@ async def process_due_alert(
 
     outcome: str
     note: str | None
-    if current.channel == "push" and not await devices_reachable(
+    if unavailable_assignment:
+        outcome, note = "failed", "Назначенный администратор недоступен; перенаправление запрещено"
+    elif current.channel == "push" and not await devices_reachable(
         session, target.admin_id, moment - timedelta(seconds=heartbeat_stale_seconds)
     ):
         # Телефон молчит — push ждать бессмысленно. Шаг помечается
@@ -371,6 +393,18 @@ async def process_due_alert(
     else:
         outcome, note = await dispatch.send(current.channel, alert, target, step=current.step)
 
+    if alert.assigned_admin_id is not None:
+        # Existing dispatchers use "delivered" for provider acceptance; this
+        # does not prove device receipt. Correlate the step to the transfer.
+        if outcome == "delivered":
+            outcome = "accepted"
+            note = (note + "; " if note else "") + "Провайдер принял; доставка на устройство не подтверждена"
+            alert.assignment_last_delivery_status = "provider_accepted"
+        elif outcome in ("failed", "skipped"):
+            alert.assignment_last_delivery_status = outcome
+        else:
+            alert.assignment_last_delivery_status = "unconfirmed"
+
     session.add(
         AlertStep(
             id=new_id("stp"),
@@ -378,6 +412,7 @@ async def process_due_alert(
             step=current.step,
             channel=current.channel,
             target_admin_id=target.admin_id,
+            assignment_version=alert.assignment_version or None,
             target_label=target.label,
             outcome=outcome,
             note=note,
@@ -392,7 +427,8 @@ async def process_due_alert(
     else:
         following = next((d for d in definitions if d.step > current.step), None)
         if following is not None and alert.current_step < alert.profile.max_steps:
-            planned = coerce_aware(alert.first_seen_at) + timedelta(seconds=following.delay_seconds)
+            anchor = alert.assigned_at or alert.first_seen_at
+            planned = coerce_aware(anchor) + timedelta(seconds=following.delay_seconds)
             # Догоняем без ожидания: после рестарта воркера просроченные
             # шаги не должны ждать полного расписания заново.
             next_at = max(planned, moment)
@@ -402,7 +438,7 @@ async def process_due_alert(
     # Тихие часы проверяются на каждом шаге, а не только на первом. Иначе
     # цепочка `push → telegram → call` ночью разбудила бы на push, а к утру
     # добралась до звонка: тихие часы получились бы только для первого шага.
-    if respects_quiet_hours and window.is_quiet(next_at, target.timezone):
+    if not unavailable_assignment and respects_quiet_hours and window.is_quiet(next_at, target.timezone):
         until = window.ends_at(next_at, target.timezone)
         logger.info(
             "тихие часы: следующий шаг алерта %s перенесён на %s", alert.id, until.isoformat()

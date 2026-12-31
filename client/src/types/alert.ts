@@ -34,12 +34,12 @@ export type EscalationStep = {
   /** Номер шага, начиная с 1. */
   step: number;
   /** Что было сделано: push / telegram / call / snooze / reassign. */
-  channel: 'push' | 'telegram' | 'call' | 'snooze' | 'reassign';
+  channel: 'push' | 'telegram' | 'call' | 'snooze' | 'reassign' | 'unknown';
   /** Кому адресован шаг. */
   target: string;
   at: string;
   /** Итог шага: доставлено, принято, без ответа, занято. */
-  outcome: 'delivered' | 'acked' | 'no_answer' | 'busy' | 'failed';
+  outcome: 'delivered' | 'acked' | 'no_answer' | 'busy' | 'failed' | 'skipped' | 'unknown';
   note?: string;
 };
 
@@ -54,7 +54,7 @@ export type Alert = {
   detail?: string;
   runbookUrl?: string;
   dedupKey: string;
-  profile: EscalationProfile;
+  profile: string;
   /** Счётчик повторов по dedup_key. */
   occurrences: number;
   firstSeenAt: string;
@@ -64,6 +64,7 @@ export type Alert = {
   escalationHistory: EscalationStep[];
   ackedAt?: string;
   ackedBy?: string;
+  snoozedUntil?: string | null;
 };
 
 export type Admin = {

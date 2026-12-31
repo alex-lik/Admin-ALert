@@ -6,6 +6,7 @@ import { StyleSheet, View } from 'react-native';
 
 import { AppText, Badge, Card, Chip, StateBadge } from './ui';
 import { colorForState, palette, radius, spacing, stateColors } from '../theme';
+import { alertActive } from '../api/alertWire';
 import type { Alert, EscalationStep } from '../types/alert';
 
 const CHANNEL_LABELS: Record<EscalationStep['channel'], string> = {
@@ -14,6 +15,7 @@ const CHANNEL_LABELS: Record<EscalationStep['channel'], string> = {
   call: 'Звонок',
   snooze: 'Snooze',
   reassign: 'Передача',
+  unknown: 'Неизвестный канал',
 };
 
 const OUTCOME_LABELS: Record<EscalationStep['outcome'], { label: string; color: string }> = {
@@ -22,6 +24,8 @@ const OUTCOME_LABELS: Record<EscalationStep['outcome'], { label: string; color: 
   no_answer: { label: 'нет ответа', color: stateColors.escalated.fg },
   busy: { label: 'занято', color: stateColors.escalated.fg },
   failed: { label: 'сбой', color: stateColors.critical.fg },
+  skipped: { label: 'пропущено', color: palette.textSecondary },
+  unknown: { label: 'неизвестный результат', color: palette.textSecondary },
 };
 
 function formatTime(iso: string): string {
@@ -41,7 +45,7 @@ function formatAgo(iso: string): string {
 /** Карточка алерта для списка. */
 export function AlertCard({ alert, onPress }: { alert: Alert; onPress: () => void }) {
   const accent = colorForState(alert.state, alert.severity, alert.project.isVip);
-  const active = alert.state !== 'resolved' && alert.state !== 'acked';
+  const active = alertActive(alert.state);
 
   return (
     <Card onPress={onPress} accent={accent}>

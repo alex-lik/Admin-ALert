@@ -16,6 +16,7 @@
  *   и пока её нет, вход приходится повторять после перезапуска.
  */
 
+
 const DEFAULT_API_URL = 'http://10.0.2.2:8080/api/v1';
 
 export class ApiError extends Error {
@@ -35,10 +36,16 @@ export class ApiError extends Error {
 
 let accessToken: string | null = null;
 let authSessionVersion = 0;
+const authListeners = new Set<() => void>();
+export function subscribeAuthSession(listener: () => void): () => void {
+  authListeners.add(listener);
+  return () => { authListeners.delete(listener); };
+}
 
 export function setAccessToken(token: string | null): void {
   accessToken = token;
   authSessionVersion += 1;
+  for (const listener of authListeners) listener();
 }
 
 export function getAccessToken(): string | null {
@@ -253,6 +260,35 @@ export async function postNotificationAlertAction(
   } finally {
     clearTimeout(timeout);
   }
+}
+
+/** Same session and transport policy as explicit notification actions. Never return stale data. */
+export async function alertScreenRequest(path: string, session: number, body?: unknown): Promise<unknown> {
+  const read = path === '/alerts?limit=200' || path === '/oncall/roster' || path === '/oncall/whoami'
+    || /^\/alerts\/alt_[a-f0-9]{16}$/.test(path);
+  const mutation = /^\/alerts\/alt_[a-f0-9]{16}\/(ack|snooze|reassign)$/.test(path);
+  if (typeof session !== 'number' || getNotificationActionSession() !== session
+      || !notificationActionEndpointAllowed() || (body === undefined ? !read : !mutation)) {
+    throw new ApiError(401, 'Войдите в защищённый сеанс');
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const value = await request<unknown>(path, {
+      method: body === undefined ? 'GET' : 'POST', body, signal: controller.signal, redirect: 'error',
+    });
+    if (controller.signal.aborted || getNotificationActionSession() !== session) {
+      throw new ApiError(401, 'Сеанс изменился');
+    }
+    return value;
+  } catch (error) {
+    // Do not echo proxy pages, response bodies or internal connection URLs.
+    const status = error instanceof ApiError ? error.status : 0;
+    throw new ApiError(status, status === 401 || status === 403
+      ? 'Нет доступа' : status === 404 ? 'Алерт не найден'
+        : status === 409 ? 'Состояние изменилось или действие недоступно'
+          : 'Ответ не подтверждён');
+  } finally { clearTimeout(timeout); }
 }
 
 /** Собирательный объект для вызовов из компонентов. */

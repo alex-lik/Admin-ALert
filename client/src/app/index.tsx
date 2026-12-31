@@ -6,15 +6,17 @@
  * время последнего срабатывания. Устранённые и подтверждённые уходят вниз.
  */
 
-import { Link, Stack, router } from 'expo-router';
-import { useMemo, useState } from 'react';
+import { Link, Stack, router, useFocusEffect } from 'expo-router';
+import { useCallback, useMemo, useState, useSyncExternalStore } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AlertCard } from '../components/AlertCard';
-import { AppText, Card, EmptyState, Screen, SettingsIcon } from '../components/ui';
-import { demoAlerts } from '../api/demoData';
-import { colorForState, palette, radius, spacing } from '../theme';
+import { AppText, Button, Card, EmptyState, Screen, SettingsIcon } from '../components/ui';
+import { getNotificationActionSession, subscribeAuthSession } from '../api/client';
+import { fetchAlertOverview } from '../api/alertScreen';
+import { alertActive, type AlertOverview } from '../api/alertWire';
+import { palette, radius, spacing } from '../theme';
 import type { Alert } from '../types/alert';
 
 type Filter = 'active' | 'acked' | 'all';
@@ -27,7 +29,7 @@ const FILTERS: { key: Filter; label: string }[] = [
 
 /** Ранг важности: чем больше, тем выше в списке. */
 function priority(alert: Alert): number {
-  const active = alert.state !== 'resolved' && alert.state !== 'acked';
+  const active = alertActive(alert.state);
   if (!active) return -1;
   if (alert.project.isVip && alert.severity === 'critical') return 100;
   if (alert.severity === 'critical') return 80;
@@ -44,23 +46,38 @@ function sortAlerts(alerts: Alert[]): Alert[] {
 }
 
 export default function AlertsScreen() {
+  const session = useSyncExternalStore(subscribeAuthSession, getNotificationActionSession, () => null);
+  if (session === null) return <Screen>
+    <AppText variant="heading">Войдите для просмотра алертов</AppText>
+    <Button label="Войти" fullWidth onPress={() => router.push('/login')} />
+  </Screen>;
+  return <AuthenticatedAlerts key={session} session={session} />;
+}
+
+function AuthenticatedAlerts({ session }: { session: number }) {
   const insets = useSafeAreaInsets();
   const [filter, setFilter] = useState<Filter>('active');
-
+  const [overview, setOverview] = useState<AlertOverview | null>(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [refresh, setRefresh] = useState(0);
+  useFocusEffect(useCallback(() => {
+    let alive = true;
+    setLoading(true); setError(''); setOverview(null);
+    void fetchAlertOverview(session).then((value) => {
+      if (alive && getNotificationActionSession() === session) setOverview(value);
+    }).catch(() => {
+      if (alive && getNotificationActionSession() === session) setError('Не удалось получить список алертов.');
+    }).finally(() => {
+      if (alive && getNotificationActionSession() === session) setLoading(false);
+    });
+    return () => { alive = false; };
+  }, [session, refresh]));
   const visible = useMemo(() => {
-    const sorted = sortAlerts(demoAlerts);
+    const sorted = sortAlerts(overview?.items ?? []);
     if (filter === 'all') return sorted;
-    if (filter === 'active') {
-      return sorted.filter((a) => a.state !== 'resolved' && a.state !== 'acked');
-    }
-    return sorted.filter((a) => a.state === 'resolved' || a.state === 'acked');
-  }, [filter]);
-
-  const activeCount = demoAlerts.filter((a) => a.state !== 'resolved' && a.state !== 'acked').length;
-  const criticalCount = demoAlerts.filter(
-    (a) => a.severity === 'critical' && a.state !== 'resolved' && a.state !== 'acked',
-  ).length;
-
+    return sorted.filter((a) => filter === 'active' ? alertActive(a.state) : !alertActive(a.state));
+  }, [overview, filter]);
   return (
     <>
       <Stack.Screen options={{ title: 'Алерты', headerShown: false }} />
@@ -70,7 +87,7 @@ export default function AlertsScreen() {
             <View style={styles.headerTitles}>
               <AppText variant="display">Алерты</AppText>
               <AppText variant="caption" color={palette.textMuted}>
-                дежурный Иван П.
+                Данные сервера
               </AppText>
             </View>
             <Link href="/settings" asChild>
@@ -85,9 +102,9 @@ export default function AlertsScreen() {
           </View>
 
           <View style={styles.stats}>
-            <StatTile value={activeCount} label="активных" tone={palette.text} />
-            <StatTile value={criticalCount} label="критичных" tone={palette.critical} />
-            <StatTile value={demoAlerts.length} label="всего за сутки" tone={palette.textSecondary} />
+            <StatTile value={overview?.active ?? '—'} label="активных" tone={palette.text} />
+            <StatTile value={overview?.critical ?? '—'} label="критичных" tone={palette.critical} />
+            <StatTile value={overview?.total ?? '—'} label="всего" tone={palette.textSecondary} />
           </View>
         </View>
 
@@ -113,12 +130,13 @@ export default function AlertsScreen() {
           })}
         </View>
 
-        {visible.length === 0 ? (
+        {loading ? <AppText>Загружаем…</AppText> : error ? <AppText color={palette.warning}>{error}</AppText>
+          : overview && visible.length === 0 ? (
           <EmptyState
-            title="Алертов нет"
+            title={overview.total > overview.items.length ? 'Нет совпадений в загруженной части' : 'Алертов нет'}
             hint={
               filter === 'active'
-                ? 'Все текущие алерты подтверждены или устранены. Это хороший знак.'
+                ? 'В загруженных данных нет активных алертов.'
                 : 'Закрытых алертов пока не было.'
             }
           />
@@ -132,6 +150,9 @@ export default function AlertsScreen() {
           ))
         )}
 
+        {overview && overview.total > overview.items.length ? <AppText color={palette.textSecondary}>Показаны первые {overview.items.length} из {overview.total}. Это не полный список.</AppText> : null}
+        <Button label="Обновить" variant="ghost" disabled={loading} onPress={() => setRefresh((n) => n + 1)} />
+        {error ? <Button label="Войти снова" variant="outline" onPress={() => router.push('/login')} /> : null}
         <Link href="/diagnostics" asChild>
           <Pressable
             accessibilityRole="button"
@@ -147,7 +168,7 @@ export default function AlertsScreen() {
   );
 }
 
-function StatTile({ value, label, tone }: { value: number; label: string; tone: string }) {
+function StatTile({ value, label, tone }: { value: number | string; label: string; tone: string }) {
   return (
     <Card style={styles.statTile}>
       <AppText variant="title" color={tone}>

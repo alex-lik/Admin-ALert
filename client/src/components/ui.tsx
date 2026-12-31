@@ -161,7 +161,7 @@ export function StateBadge({ state, severity, isVip }: { state: AlertState; seve
   const tone = stateColors[key];
 
   return (
-    <Badge label={isVip && state !== 'resolved' && state !== 'acked' ? 'VIP' : STATE_LABELS[state]} fg={color} bg={tone.bg} border={tone.border} />
+    <Badge label={isVip && state !== 'resolved' && state !== 'expired' && state !== 'acked' ? 'VIP' : STATE_LABELS[state]} fg={color} bg={tone.bg} border={tone.border} />
   );
 }
 

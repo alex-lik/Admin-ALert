@@ -126,7 +126,7 @@ export type StateColorKey = keyof typeof stateColors;
 
 /** Единая точка правды: состояние -> цвета. Иначе появятся «почти красные» оттенки. */
 export function colorForState(state: AlertState, severity: Severity, isVip: boolean): string {
-  if (isVip && state !== 'resolved' && state !== 'acked') {
+  if (isVip && state !== 'resolved' && state !== 'expired' && state !== 'acked') {
     return severity === 'critical' ? stateColors.vip.fg : stateColors.vip.fg;
   }
   switch (state) {

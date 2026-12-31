@@ -1,0 +1,123 @@
+{
+  "$comment": "Generated from IncomingEvent.model_json_schema(mode='validation'). Runtime Pydantic validators and authenticated ingestion remain authoritative.",
+  "$defs": {
+    "EventStatus": {
+      "enum": [
+        "firing",
+        "resolved"
+      ],
+      "title": "EventStatus",
+      "type": "string"
+    },
+    "Severity": {
+      "description": "Уровень алерта.\n\nРазница между ними не в формулировке, а в поведении:\n`warning` уважает тихие часы, `critical` — нет. Критический\nинцидент не должен ждать утра.",
+      "enum": [
+        "warning",
+        "critical"
+      ],
+      "title": "Severity",
+      "type": "string"
+    }
+  },
+  "$id": "urn:adminalert:incoming-event:v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Событие от источника алертов.",
+  "properties": {
+    "check": {
+      "description": "Имя проверки",
+      "examples": [
+        "disk_space",
+        "api_latency"
+      ],
+      "title": "Check",
+      "type": "string"
+    },
+    "dedup_key": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Ключ дедупликации. Если не задан — соберётся из project:check:host.",
+      "title": "Dedup Key"
+    },
+    "host": {
+      "description": "Хост или источник проверки",
+      "examples": [
+        "db-master-01"
+      ],
+      "title": "Host",
+      "type": "string"
+    },
+    "labels": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Произвольные метки источника",
+      "title": "Labels",
+      "type": "object"
+    },
+    "occurred_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Время события на стороне источника",
+      "title": "Occurred At"
+    },
+    "project": {
+      "description": "Идентификатор проекта в системе",
+      "examples": [
+        "flytaxi"
+      ],
+      "title": "Project",
+      "type": "string"
+    },
+    "runbook_url": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Ссылка на инструкцию",
+      "title": "Runbook Url"
+    },
+    "severity": {
+      "$ref": "#/$defs/Severity",
+      "description": "Уровень: warning учитывает тихие часы, critical — игнорирует их"
+    },
+    "status": {
+      "$ref": "#/$defs/EventStatus",
+      "default": "firing"
+    },
+    "summary": {
+      "description": "Что случилось, человеческим языком",
+      "maxLength": 500,
+      "title": "Summary",
+      "type": "string"
+    }
+  },
+  "required": [
+    "project",
+    "host",
+    "check",
+    "severity",
+    "summary"
+  ],
+  "title": "IncomingEvent",
+  "type": "object"
+}

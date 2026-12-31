@@ -13,8 +13,8 @@
   `data` с `priority: high`, а уведомление строит приложение (план 2.17).
   Без высокого приоритета data-only в фоне Android считает его фоновым и
   игнорирует.
-* **Разбор ошибок — не формальность.** `UNREGISTERED`/`INVALID_ARGUMENT` означают,
-  что токен мёртв: приложение удалено, сброшены данные или переустановлено. Такой
+* **Разбор ошибок — не формальность.** Только явный типизированный `UNREGISTERED` подтверждает,
+  что токен отозван: приложение удалено, сброшены данные или переустановлено. Такой
   токен надо деактивировать, иначе сервер будет пейджить в пустоту до вечности
   (план 2.19). Всё остальное — временная беда, её надо повторить, а не выкидывать.
 """
@@ -41,7 +41,7 @@ FCM_SEND_URI = "https://fcm.googleapis.com/v1/projects/{project_id}/messages:sen
 TOKEN_TTL_SECONDS = 3600
 TOKEN_REFRESH_MARGIN_SECONDS = 60
 
-Outcome = Literal["delivered", "failed", "skipped", "invalid_token"]
+Outcome = Literal["delivered", "failed", "skipped", "invalid_token", "unknown"]
 
 
 @dataclass(frozen=True)
@@ -107,16 +107,22 @@ class GoogleTokenProvider:
                 "assertion": assertion,
             },
             timeout=15.0,
+            follow_redirects=False,
         )
         if response.status_code != 200:
-            detail = response.text[:200]
-            raise PushNotConfigured(f"Google отклонил JWT: HTTP {response.status_code} {detail}")
-
-        payload = response.json()
-        self._access_token = payload["access_token"]
-        self._expires_at = (
-            now + int(payload.get("expires_in", TOKEN_TTL_SECONDS)) - (TOKEN_REFRESH_MARGIN_SECONDS)
-        )
+            raise PushNotConfigured(f"Google token HTTP {response.status_code}")
+        try:
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise ValueError("invalid token response")
+            token = payload.get("access_token")
+            ttl = payload.get("expires_in", TOKEN_TTL_SECONDS)
+            if not isinstance(token, str) or not token or type(ttl) is not int or not 0 < ttl <= 86400:
+                raise ValueError("invalid token response")
+        except (ValueError, TypeError):
+            raise PushNotConfigured("Google token response invalid") from None
+        self._access_token = token
+        self._expires_at = now + ttl - TOKEN_REFRESH_MARGIN_SECONDS
         return self._access_token
 
     def _make_assertion(self, issued_at: float) -> str:
@@ -198,7 +204,7 @@ class FcmClient:
         apns_alert: dict[str, str] | None = None,
         apns_critical: bool = False,
     ) -> PushResult:
-        """Отправить data-сообщение. Никогда не бросает: сеть падает — это failed.
+        """Отправить data-сообщение. Неизвестный результат отправки — unknown.
 
         Отправка лежит в пути HTTP-запроса алерта, поэтому исключение здесь
         превратилось бы в 500 у источника события из-за чужой проблемы.
@@ -221,21 +227,37 @@ class FcmClient:
         if apns_alert is not None:
             message["apns"] = _apns_block(apns_alert, critical=apns_critical)
 
-        client = await self._client()
         try:
+            client = await self._client()
             access_token = await self._tokens.get(client)
+        except Exception:  # noqa: BLE001 — no push attempted yet; never echo key/body/URL
+            return PushResult("failed", "FCM недоступен: получение токена не подтверждено")
+        try:
             response = await client.post(
                 FCM_SEND_URI.format(project_id=self._account.project_id),
                 headers={"Authorization": f"Bearer {access_token}"},
                 json={"message": message},
                 timeout=10.0,
+                follow_redirects=False,
             )
-        except (httpx.HTTPError, PushNotConfigured) as exc:
-            return PushResult("failed", f"FCM недоступен: {type(exc).__name__}: {exc}")
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            return PushResult("failed", "FCM недоступен: соединение не установлено")
+        except Exception:  # noqa: BLE001 — request may already have reached FCM
+            return PushResult("unknown", "FCM: результат отправки неизвестен")
 
         if response.status_code == 200:
-            return PushResult("delivered", response.json().get("name"))
-
+            try:
+                payload = response.json()
+                name = payload.get("name") if isinstance(payload, dict) else None
+            except (ValueError, TypeError):
+                name = None
+            if isinstance(name, str) and name.strip():
+                # Keep historical outcome for existing callers. FCM acceptance
+                # is not proof of delivery to a device.
+                return PushResult("delivered", "FCM принял сообщение")
+            return PushResult("unknown", "FCM: ответ о принятии не подтверждён")
+        if 200 <= response.status_code < 300:
+            return PushResult("unknown", "FCM: неожиданный ответ о принятии")
         return _classify_error(response)
 
 
@@ -267,43 +289,34 @@ def _apns_block(alert: dict[str, str], *, critical: bool) -> dict[str, Any]:
 
 
 def _classify_error(response: httpx.Response) -> PushResult:
-    """Разобрать ответ FCM. Главное здесь — отличить мёртвый токен от сбоя сети.
+    """Typed FCM token revocation only; never copy provider bodies to audit.
 
-    Ошибку деактивации устройства нельзя смешивать с временной: погасив токен из-за
-    того, что Google мигрирует базы, мы отрежем дежурного от алертов.
+    https://firebase.google.com/docs/cloud-messaging/error-codes
+    INVALID_ARGUMENT also means malformed payload/TTL and NOT_FOUND can be
+    project/configuration related; neither proves that a registration died.
     """
+    code = response.status_code
     try:
-        error = response.json().get("error", {})
-    except (ValueError, AttributeError):
-        # Ответ без JSON (прокси, 502 от балансировщика). Текст режем, чтобы
-        # HTML-страница не уехала в аудит целиком.
-        return PushResult("failed", f"FCM HTTP {response.status_code}: {response.text[:200]}")
-
-    status = str(error.get("status", ""))
-    message = str(error.get("message", ""))[:200]
-    error_codes = {
-        d.get("errorCode")
-        for d in error.get("details", [])
-        if isinstance(d, dict) and d.get("errorCode")
-    }
-
-    # Токен отозван или невалиден: приложение удалено/переустановлено.
-    if error_codes & {"UNREGISTERED", "INVALID_ARGUMENT", "SENDER_ID_MISMATCH"}:
-        return PushResult(
-            "invalid_token",
-            f"{status or 'INVALID'}: {message}",
-            token_invalid=True,
-        )
-
-    # 404 без errorCode тоже означает несуществующий токен: FCM так отвечает,
-    # когда токен не существует вовсе, а не сломан.
-    if response.status_code == 404 and status in {"NOT_FOUND", ""}:
-        return PushResult("invalid_token", message or "токен не найден", token_invalid=True)
-
-    if error_codes & {"QUOTA_EXCEEDED", "RESOURCE_EXHAUSTED"}:
-        return PushResult("failed", f"{status}: {message} — исчерпана квота проекта")
-
-    if response.status_code >= 500 or status in {"UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED"}:
-        return PushResult("failed", f"{status or 'UNAVAILABLE'}: {message}")
-
-    return PushResult("failed", f"{status or 'UNKNOWN'}: {message}")
+        body = response.json()
+        error = body.get("error") if isinstance(body, dict) else None
+    except (ValueError, TypeError):
+        error = None
+    if not isinstance(error, dict):
+        return PushResult("failed", f"FCM HTTP {code}: ответ ошибки не распознан")
+    status = error.get("status")
+    details = error.get("details")
+    codes = {
+        row["errorCode"] for row in details
+        if isinstance(row, dict)
+        and row.get("@type") == "type.googleapis.com/google.firebase.fcm.v1.FcmError"
+        and isinstance(row.get("errorCode"), str)
+    } if isinstance(details, list) else set()
+    if code == 404 and error.get("code") == 404 and status == "NOT_FOUND" and codes == {"UNREGISTERED"}:
+        return PushResult("invalid_token", "FCM: UNREGISTERED", token_invalid=True)
+    if code == 429 or status == "RESOURCE_EXHAUSTED" or "QUOTA_EXCEEDED" in codes:
+        return PushResult("failed", f"FCM HTTP {code}: квота")
+    if code >= 500 or status in ("UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED"):
+        return PushResult("failed", f"FCM HTTP {code}: временный сбой")
+    # Sender mismatch or malformed/ambiguous request requires reconciliation;
+    # no blanket deactivation of a possibly valid device.
+    return PushResult("failed", f"FCM HTTP {code}: запрос отклонён")

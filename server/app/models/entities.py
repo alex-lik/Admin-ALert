@@ -350,7 +350,7 @@ class AlertStep(Base):
     # Nullable for pre-transfer history; never manufacture attribution for old rows.
     assignment_version: Mapped[int | None] = mapped_column(Integer)
 
-    # delivered | accepted | acked | no_answer | busy | failed | skipped
+    # delivered | accepted | acked | no_answer | busy | failed | skipped | unknown
     outcome: Mapped[str] = mapped_column(String(16), nullable=False)
     note: Mapped[str | None] = mapped_column(Text)
 

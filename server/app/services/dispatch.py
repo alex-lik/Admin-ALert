@@ -18,13 +18,14 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from sqlalchemy import select, update
+from sqlalchemy import select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.entities import Admin, Alert, Device
 from app.models.enums import Severity
 from app.services.alerts import now
 from app.services.escalation import Target
+from app.services.metrics import metrics
 from app.services.push import FcmClient, PushNotConfigured, PushResult, ServiceAccount
 from app.services.telegram import TelegramClient
 
@@ -210,18 +211,14 @@ class PushDispatcher:
                 if device.platform == "ios"
                 else None
             )
-            results.append(
-                (
-                    device,
-                    await self._fcm.send_data(
-                        device.token,
-                        data,
-                        collapse_key=alert.dedup_key,
-                        apns_alert=apns_alert,
-                        apns_critical=self._apns_critical,
-                    ),
+            try:
+                result = await self._fcm.send_data(
+                    device.token, data, collapse_key=alert.dedup_key,
+                    apns_alert=apns_alert, apns_critical=self._apns_critical,
                 )
-            )
+            except Exception:  # noqa: BLE001 — one broken adapter/device must not stop other devices
+                result = PushResult("unknown", "FCM: результат отправки неизвестен")
+            results.append((device, result))
         return results
 
     async def load_for_notify(self, alert_id: str) -> Alert | None:
@@ -270,32 +267,37 @@ class PushDispatcher:
         results: list[tuple[DeviceRef, PushResult]],
         target_label: str,
         *,
-        prefix: str = "доставлено",
+        prefix: str = "принято FCM",
     ) -> tuple[str, str | None]:
         """Отключить мёртвые токены и свести отправки в один вердикт шага."""
-        dead = [device.id for device, res in results if res.token_invalid]
+        dead = [device for device, res in results if res.token_invalid and res.outcome == "invalid_token"]
+        deactivated: int | None = 0
+        cleanup_failed = False
         if dead:
-            await self._deactivate(dead)
+            try:
+                deactivated = await self._deactivate(dead)
+            except Exception:  # noqa: BLE001 — accepted sends must not be replayed because cleanup failed
+                logger.warning("FCM invalid-token cleanup not confirmed")
+                metrics.increment("adminalert_push_cleanup_failed_total")
+                deactivated = None
+                cleanup_failed = True
+        outcome, note = _aggregate(results, target_label, prefix=prefix, deactivated=deactivated)
+        if cleanup_failed:
+            note = (note + "; " if note else "") + "отключение токенов не подтверждено"
+        return outcome, note
 
-        return _aggregate(results, target_label, prefix=prefix)
-
-    async def _deactivate(self, device_ids: list[str]) -> None:
-        """Отключить устройства с мёртвым токеном (план, задача 2.19).
-
-        Не удаляем строку: по ней видно, что устройство существовало. Когда админ
-        зайдёт с того же телефона, он пришлёт тот же токен, регистрация снова
-        включит устройство — иначе пришлось бы заводить новую запись.
-
-        Отдельная транзакция: сессия воркера после шага коммитится, и деактивация
-        не должна ехать в том же коммите — иначе сбой отправки утащил бы за собой
-        состояние шага.
-        """
-        logger.info("отключаю устройства с недействительным push-токеном: %s", device_ids)
+    async def _deactivate(self, devices: list[DeviceRef]) -> int | None:
+        """Only the exact rejected token/device pair; never disable a replacement token."""
         async with self._session_factory() as session:
-            await session.execute(
-                update(Device).where(Device.id.in_(device_ids)).values(is_active=False)
+            result = await session.execute(
+                update(Device).where(
+                    tuple_(Device.id, Device.token).in_([(d.id, d.token) for d in devices]),
+                    Device.is_active.is_(True),
+                ).values(is_active=False)
             )
+            changed = getattr(result, "rowcount", -1)
             await session.commit()
+        return changed if isinstance(changed, int) and changed >= 0 else None
 
 
 async def notify_resolved(dispatcher: PushDispatcher, alert_id: str) -> str:
@@ -330,7 +332,8 @@ async def notify_resolved(dispatcher: PushDispatcher, alert_id: str) -> str:
         try:
             result, note = await dispatcher.send_resolved(alert, Target(admin.id, admin.name))
         except Exception:  # noqa: BLE001 — уведомление не важнее самого факта resolve
-            logger.exception("уведомление о resolved не отправлено: alert=%s", alert_id)
+            logger.warning("resolved notification result unknown")
+            outcome = _worse(outcome, "unknown")
             continue
         outcome = _worse(outcome, result)
         if note:
@@ -385,34 +388,35 @@ def _subtitle(alert: Alert) -> str:
 
 
 def _aggregate(
-    results: list[tuple[DeviceRef, PushResult]], target_label: str, *, prefix: str
+    results: list[tuple[DeviceRef, PushResult]], target_label: str, *, prefix: str,
+    deactivated: int | None = None,
 ) -> tuple[str, str | None]:
-    """Свести отправку во все устройства в один вердикт шага."""
-    delivered = sum(1 for _, res in results if res.outcome == "delivered")
-    invalid = sum(1 for _, res in results if res.token_invalid)
+    """Provider acceptance, explicit failure and unknown are different outcomes."""
+    total = len(results)
+    accepted = sum(res.outcome == "delivered" for _, res in results)
+    unknown = sum(res.outcome == "unknown" for _, res in results)
+    invalid = sum(res.token_invalid and res.outcome == "invalid_token" for _, res in results)
     notes: list[str] = []
-
-    if delivered == len(results):
-        notes.append(f"{prefix} на {delivered} устройств")
-    else:
-        if delivered:
-            notes.append(f"{prefix} {delivered} из {len(results)} устройств")
-        if invalid:
-            notes.append(f"{invalid} устройств с мёртвым токеном отключены")
-
-    if delivered == 0:
-        # Причину берём из ответа FCM: «мёртвый токен» и «сеть легла» — разные
-        # ситуации с разными последствиями, и по аудиту их надо различать.
-        detail = next((res.note for _, res in results if res.note), None)
-        summary = "; ".join(notes) if notes else f"{target_label}: доставить не на что"
-        return ("failed", f"{summary} ({detail})" if detail else summary)
-
-    return ("delivered", f"{target_label}: {'; '.join(notes)}")
+    if accepted:
+        notes.append(f"{prefix} на {accepted} устройств" if accepted == total
+                     else f"{prefix} {accepted} из {total} устройств")
+    if unknown:
+        notes.append(f"{unknown} результатов неизвестны")
+    if invalid:
+        notes.append(f"{invalid} устройств с мёртвым токеном")
+        if deactivated is not None:
+            notes.append(f"отключено {deactivated} совпавших токенов")
+    if not notes:
+        notes.append("нет подтверждённых отправок" if total else "нет активных устройств")
+    # A known accept remains accepted even if another device is ambiguous.
+    # No raw provider result/body/exception or token included in the note.
+    outcome = "delivered" if accepted else "unknown" if unknown else "failed"
+    return outcome, f"{target_label}: {'; '.join(notes)}"
 
 
 def _worse(left: str, right: str) -> str:
     """Правило приоритета итогов: неудача важнее успеха."""
-    order = {"skipped": 0, "delivered": 1, "failed": 2}
+    order = {"skipped": 0, "delivered": 1, "failed": 2, "unknown": 3}
     return right if order.get(right, 0) > order.get(left, 0) else left
 
 

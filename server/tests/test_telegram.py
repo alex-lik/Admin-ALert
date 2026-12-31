@@ -270,7 +270,8 @@ async def test_telegram_ok_false_is_failure() -> None:
     result = await client.send_alert("555", title="t", body="b", alert_id="a1", step=1)
 
     assert result.outcome == "failed"
-    assert "bot was kicked" in (result.note or "")
+    assert "403" in (result.note or "")
+    assert "bot was kicked" not in (result.note or "")
 
 
 async def test_without_token_send_is_skipped_not_failed() -> None:

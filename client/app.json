@@ -24,6 +24,7 @@
       "googleServicesFile": "./google-services.json",
       "permissions": [
         "POST_NOTIFICATIONS",
+        "ACCESS_NOTIFICATION_POLICY",
         "SCHEDULE_EXACT_ALARM",
         "USE_EXACT_ALARM",
         "USE_FULL_SCREEN_INTENT",

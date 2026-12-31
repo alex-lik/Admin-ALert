@@ -24,6 +24,22 @@ import httpx
 
 logger = logging.getLogger("admin-alert.telegram")
 
+
+class _BotURLLogFilter(logging.Filter):
+    """HTTPX INFO request summaries contain the Bot API credential in the URL.
+
+    Keep all unrelated HTTPX records; suppress only exact Telegram Bot API URL
+    summaries before handlers/propagation. Do not change global log levels.
+    """
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            return "https://api.telegram.org/bot" not in record.getMessage().lower()
+        except Exception:  # logging must not break a provider request
+            return False
+
+
+_BOT_URL_LOG_FILTER = _BotURLLogFilter()
+
 API_BASE = "https://api.telegram.org/bot{token}/{method}"
 TIMEOUT_SECONDS = 10.0
 
@@ -66,6 +82,8 @@ class TelegramClient:
     def __init__(self, token: str | None, *, http: httpx.AsyncClient | None = None) -> None:
         self._token = token
         self._http = http
+        if token:
+            logging.getLogger("httpx").addFilter(_BOT_URL_LOG_FILTER)
 
     @property
     def configured(self) -> bool:

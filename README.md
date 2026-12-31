@@ -30,6 +30,10 @@ Alertmanager / Uptime Kuma / Zabbix / curl
 | `.github/` | шаблон PR | рабочий |
 | `Makefile` | команды, включая `make check` (замена CI) | рабочий |
 
+## Дежурным администраторам
+
+[Памятка: разрешения Android/iOS, профили эскалации и приёмка канала](docs/admin-guide.md). Сверена с dev-источником; текущие ограничения и draft-функции явно отмечены. Не является подтверждением production readiness.
+
 ## План работ
 
 Источник правды — [`docs/plan.md`](docs/plan.md). 5 блоков, чекбоксы:

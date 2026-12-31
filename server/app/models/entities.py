@@ -13,8 +13,8 @@
 
 * `Alert.next_action_at` — вся «память» таймеров живёт здесь, а не в
   процессе воркера. Рестарт воркера не теряет эскалацию (задача 1.4).
-* `Alert.dedup_key` уникален среди активных алертов: повторное событие
-  обновляет счётчик, а не создаёт новый алерт (задача 2.4).
+* Пара `(Alert.project_id, Alert.dedup_key)` уникальна среди активных алертов:
+  повтор в том же проекте обновляет счётчик, а не создаёт новый алерт (задача 2.4).
 * `AlertStep` хранит, что уже выполнено. По нему считается, какой шаг
   следующий, и рисуется история эскалации в клиенте (задача 2.22).
 """
@@ -238,11 +238,11 @@ class Alert(TimestampMixin, Base):
         # Главный индекс воркера: «дай просроченные таймеры».
         Index("ix_alerts_next_action_at", "next_action_at"),
         Index("ix_alerts_state", "state"),
-        # Один активный алерт на dedup_key. Частичный индекс: закрытые алерты
-        # с тем же ключом остаются в истории и не конфликтуют с новыми.
+        # Один активный алерт на ключ в рамках проекта. Другой проект может
+        # использовать тот же ключ; закрытая история не конфликтует с новым.
         #
         # Условие продублировано для Postgres и SQLite намеренно. Без
-        # `sqlite_where` на SQLite получился бы обычный UNIQUE(dedup_key), и
+        # `sqlite_where` на SQLite был бы обычный UNIQUE(project_id, dedup_key), и
         # resolved-алерт с тем же ключом заблокировал бы создание нового —
         # то есть после устранения проблемы повторное срабатывание
         # перестало бы доходить до дежурного вообще.
@@ -250,12 +250,14 @@ class Alert(TimestampMixin, Base):
         # Acked здесь считается активным: подтверждение означает «я занимаюсь»,
         # а не «проблемы больше нет». Новая эскалация начнётся после resolve.
         Index(
-            "uq_alerts_active_dedup",
+            "uq_alerts_active_project_dedup",
+            "project_id",
             "dedup_key",
             unique=True,
             postgresql_where=text("state NOT IN ('resolved', 'expired')"),
             sqlite_where=text("state NOT IN ('resolved', 'expired')"),
         ),
+        Index("ix_alerts_project_dedup_history", "project_id", "dedup_key", "last_seen_at"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

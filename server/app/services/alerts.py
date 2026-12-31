@@ -1,9 +1,11 @@
 """Логика алертов: приём событий, дедупликация, переходы состояний (2.3–2.6, 2.14)."""
 
+import sqlite3
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import ColumnElement, case, func, select
+from sqlalchemy import ColumnElement, case, func, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -21,6 +23,14 @@ from app.schemas.events import EventStatus, IncomingEvent
 
 class AlertError(RuntimeError):
     pass
+
+
+class AlertInputError(AlertError):
+    """Invalid incoming identifier or key; no database write was attempted."""
+
+
+class AlertIngestBusy(AlertError):
+    """A SQLite writer is holding the database; retry the whole request."""
 
 
 def new_id(prefix: str) -> str:
@@ -96,6 +106,57 @@ async def upsert_check(
 # ───────────────────────────── Приём событий ─────────────────────────────
 
 
+def _validated_dedup_key(event: IncomingEvent) -> str:
+    """Preserve legacy key strings; reject values that cannot safely fit the DB."""
+    key = event.resolved_dedup_key
+    if not key.strip() or len(key) > 255 or "\x00" in key:
+        raise AlertInputError("Недопустимый ключ дедупликации")
+    if event.status is EventStatus.FIRING:
+        # These values are persisted as hosts.name / checks.key when creating the alert.
+        for value, limit in ((event.host, 200), (event.check, 120)):
+            if not value.strip() or len(value) > limit or "\x00" in value:
+                raise AlertInputError("Недопустимый идентификатор хоста или проверки")
+    return key
+
+
+async def _lock_ingest_project(session: AsyncSession, project_id: str) -> Project:
+    """Serialize all ingest/resolve requests for one authenticated project.
+
+    Postgres takes a row lock. SQLite has no row locks; the no-op SQL update
+    takes its DB writer lock without changing project values or timestamps.
+    A busy SQLite database requests a fresh transaction, not an unsafe retry
+    in a stale snapshot. The lock is held until the caller commits/rolls back.
+    """
+    statement = (
+        select(Project)
+        .where(Project.id == project_id)
+        .execution_options(populate_existing=True)
+    )
+    dialect = session.get_bind().dialect.name
+    if dialect == "postgresql":
+        statement = statement.with_for_update()
+    elif dialect == "sqlite":
+        try:
+            await session.execute(
+                text("UPDATE projects SET id = id WHERE id = :project_id"),
+                {"project_id": project_id},
+            )
+        except OperationalError as exc:
+            code = getattr(exc.orig, "sqlite_errorcode", None)
+            if isinstance(code, int) and (code & 0xFF) in (
+                sqlite3.SQLITE_BUSY,
+                sqlite3.SQLITE_LOCKED,
+            ):
+                raise AlertIngestBusy("Приём событий временно занят") from None
+            raise
+    else:
+        raise RuntimeError("Unsupported database dialect for event ingestion")
+    locked = (await session.execute(statement)).scalar_one_or_none()
+    if locked is None:
+        raise AlertError("Проект недоступен")
+    return locked
+
+
 async def ingest_event(
     session: AsyncSession,
     project: Project,
@@ -104,22 +165,30 @@ async def ingest_event(
     """Обработать входящее событие.
 
     Возвращает `(alert, created)`. `created=False` означает, что алерт с таким
-    `dedup_key` уже шёл: инцидент тот же, эскалация заново не запускается,
-    растёт только счётчик (задача 2.4).
+    `dedup_key` уже шёл в том же аутентифицированном проекте: инцидент тот же,
+    эскалация заново не запускается, растёт только счётчик (задача 2.4).
+    Поле event.project не является источником прав; его legacy-строка только
+    участвует в построении ключа, если явный ключ отсутствует.
     """
-    dedup_key = event.resolved_dedup_key
+    dedup_key = _validated_dedup_key(event)
+    project_id = project.id  # authority: authenticated Project, never payload text
+    project = await _lock_ingest_project(session, project_id)
 
     result = await session.execute(
-        select(Alert).where(
+        select(Alert)
+        .where(
+            Alert.project_id == project_id,
             Alert.dedup_key == dedup_key,
             Alert.state.notin_([AlertState.RESOLVED, AlertState.EXPIRED]),
         )
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     alert = result.scalar_one_or_none()
 
     # Источник сообщает, что проблема устранена (задача 2.6).
     if event.status is EventStatus.RESOLVED:
-        return await _ingest_resolved(session, dedup_key, alert)
+        return await _ingest_resolved(session, project_id, dedup_key, alert)
 
     if alert is not None:
         # Повтор по dedup_key. Ключевое: current_step и next_action_at не
@@ -182,7 +251,7 @@ async def _arm_first_timer(session: AsyncSession, alert: Alert) -> None:
 
 
 async def _ingest_resolved(
-    session: AsyncSession, dedup_key: str, alert: Alert | None
+    session: AsyncSession, project_id: str, dedup_key: str, alert: Alert | None
 ) -> tuple[Alert, bool]:
     """Закрыть алерт по событию resolved: остановить таймеры (задача 2.6).
 
@@ -192,16 +261,18 @@ async def _ingest_resolved(
     не растёт. Если и истории нет — источнику честный 404 через AlertError,
     а не выдуманный алерт.
     """
+    if alert is not None and alert.project_id != project_id:
+        raise RuntimeError("Alert project boundary violation")
     if alert is None:
         history = await session.execute(
             select(Alert)
-            .where(Alert.dedup_key == dedup_key)
-            .order_by(Alert.last_seen_at.desc())
+            .where(Alert.project_id == project_id, Alert.dedup_key == dedup_key)
+            .order_by(Alert.last_seen_at.desc(), Alert.id.desc())
             .limit(1)
         )
         previous = history.scalar_one_or_none()
         if previous is None:
-            raise AlertError(f"нет алерта с ключом {dedup_key}: закрывать нечего")
+            raise AlertError("нет алерта в этом проекте: закрывать нечего")
         return previous, False
 
     await transition(session, alert, AlertState.RESOLVED)

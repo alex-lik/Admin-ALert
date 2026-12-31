@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.deps import SessionDep, resolve_project
 from app.schemas.events import EventAccepted, EventStatus, IncomingEvent
-from app.services.alerts import AlertError, ingest_event
+from app.services.alerts import AlertError, AlertIngestBusy, AlertInputError, ingest_event
 from app.services.metrics import metrics
 from app.services.ratelimit import get_limiter
 
@@ -74,8 +74,19 @@ async def receive_event(
 
     try:
         alert, created = await ingest_event(session, project, event)
+    except AlertInputError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    except AlertIngestBusy as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Приём событий временно занят; повторите запрос",
+            headers={"Retry-After": "1"},
+        ) from exc
     except AlertError as exc:
-        # Единственный случай: resolved без истории. Выдумывать алерт
+        # resolved без истории в этом проекте. Выдумывать алерт
         # не будем — источнику честный 404, а не пустой ответ.
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001

@@ -248,8 +248,9 @@ def _apns_block(alert: dict[str, str], *, critical: bool) -> dict[str, Any]:
 
     Про `critical: 1`: Apple требует entitlement Critical Alerts, а без него
     отправляет `BadPriority` и сообщение не доходит вовсе. Поэтому флаг
-    включается настройкой и по умолчанию выключен — иначе «критичный» push
-    молча пропадал бы на всех iPhone.
+    включается только после selective policy + verified grant в Dispatcher.
+    Без evidence здесь ordinary active; Time Sensitive требует отдельной
+    политики. Никакой automatic bypass Focus для warning/resolved.
     """
     sound: Any = "default"
     if critical:
@@ -258,7 +259,7 @@ def _apns_block(alert: dict[str, str], *, critical: bool) -> dict[str, Any]:
     aps: dict[str, Any] = {
         "alert": {"title": alert["title"], "body": alert["body"]},
         "sound": sound,
-        "interruption-level": "time-sensitive",
+        "interruption-level": "critical" if critical else "active",
     }
     return {
         "headers": {"apns-priority": "10", "apns-push-type": "alert"},

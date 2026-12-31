@@ -261,13 +261,14 @@ async def test_apns_critical_sound_requires_flag(
     await fcm.send_data("token-1", {"a": "b"}, apns_alert={"title": "t", "body": "b"})
     aps = sent_messages[0]["message"]["apns"]["payload"]["aps"]
     assert aps["sound"] == "default"
-    assert aps["interruption-level"] == "time-sensitive"
+    assert aps["interruption-level"] == "active"
 
     await fcm.send_data(
         "token-2", {"a": "b"}, apns_alert={"title": "t", "body": "b"}, apns_critical=True
     )
     aps = sent_messages[1]["message"]["apns"]["payload"]["aps"]
     assert aps["sound"] == {"critical": 1, "name": "default", "volume": 1.0}
+    assert aps["interruption-level"] == "critical"
 
 
 @pytest.mark.parametrize(
@@ -618,3 +619,30 @@ def test_make_dispatcher_with_broken_file_logs_and_continues(tmp_path, caplog) -
     dispatcher = dispatch.make_dispatcher(Settings())
 
     assert dispatcher.configured is False
+
+
+async def test_ios_active_and_resolved_default_deny_without_consent_source(
+    session: AsyncSession, session_factory, fcm: FcmClient, sent_messages, alert: Alert, admin
+) -> None:
+    """Real DB device lookup + mocked FCM; the old global flag is not approval."""
+    add_device(session, admin.id, "fixture-ios-000001", platform="ios")
+    add_device(session, admin.id, "fixture-android-000002", platform="android")
+    await session.commit()
+    dispatcher = PushDispatcher(session_factory, fcm, apns_critical=True)
+    await dispatcher.send("push", alert, Target(admin.id, "fixture"))
+    ios = next(m["message"] for m in sent_messages if "apns" in m["message"])
+    android = next(m["message"] for m in sent_messages if "apns" not in m["message"])
+    assert ios["apns"]["payload"]["aps"]["alert"]["title"] == "Активный инцидент"
+    assert ios["apns"]["payload"]["aps"]["sound"] == "default"
+    assert ios["apns"]["payload"]["aps"]["interruption-level"] == "active"
+    assert "project" not in ios["data"] and "dedup_key" not in ios["data"]
+    assert android["data"]["summary"] == alert.summary
+    assert android["android"]["collapse_key"] == alert.dedup_key
+    sent_messages.clear()
+    alert.state = AlertState.RESOLVED
+    await session.commit()
+    await dispatcher.send_resolved(alert, Target(admin.id, "fixture"))
+    ios = next(m["message"] for m in sent_messages if "apns" in m["message"])
+    assert ios["apns"]["payload"]["aps"]["alert"]["title"] == "Проблема устранена"
+    assert ios["apns"]["payload"]["aps"]["sound"] == "default"
+    assert ios["data"]["type"] == "resolved"

@@ -14,8 +14,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from sqlalchemy import select, update
@@ -24,6 +25,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.entities import Admin, Alert, Device
 from app.models.enums import Severity
 from app.services.alerts import now
+from app.services.apns_policy import (
+    CriticalContext,
+    CriticalGrant,
+    CriticalPolicy,
+    ios_banner,
+    ios_data,
+)
 from app.services.escalation import Target
 from app.services.push import FcmClient, PushNotConfigured, PushResult, ServiceAccount
 from app.services.telegram import TelegramClient
@@ -31,6 +39,7 @@ from app.services.telegram import TelegramClient
 logger = logging.getLogger("admin-alert.dispatch")
 
 SessionFactory = Callable[[], AsyncSession]
+CriticalGrantReader = Callable[[CriticalContext], Awaitable[CriticalGrant | None]]
 
 
 @dataclass(frozen=True)
@@ -76,11 +85,17 @@ class PushDispatcher:
         *,
         telegram: TelegramClient | None = None,
         apns_critical: bool = False,
+        apns_policy: CriticalPolicy | None = None,
+        apns_grant_reader: CriticalGrantReader | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._fcm = fcm
         self._telegram = telegram
         self._apns_critical = apns_critical
+        # No production permission provider exists yet. The flag is necessary
+        # but never sufficient: policy/grant are explicitly absent by default.
+        self._apns_policy = apns_policy
+        self._apns_grant_reader = apns_grant_reader
 
     @property
     def configured(self) -> bool:
@@ -132,7 +147,7 @@ class PushDispatcher:
         # вызывающий: связи у чужого объекта могут быть не прогружены.
         fresh = await self.load_for_notify(alert.id) or alert
         data = build_alert_payload(fresh, channel)
-        results = await self._fan_out(devices, fresh, data)
+        results = await self._fan_out(devices, fresh, data, admin_id=target.admin_id)
 
         return await self._finish(results, target.label)
 
@@ -187,12 +202,42 @@ class PushDispatcher:
             return ("skipped", f"у {target.label} нет активных устройств")
 
         data = build_alert_payload(alert, "push", resolved=True)
-        results = await self._fan_out(devices, alert, data)
+        results = await self._fan_out(devices, alert, data, admin_id=target.admin_id)
 
         return await self._finish(results, target.label, prefix="устранено")
 
+    async def _critical_for(
+        self, device: DeviceRef, alert: Alert, data: dict[str, str], admin_id: str
+    ) -> bool:
+        """Flag + approved check + current per-device evidence, or ordinary push."""
+        policy = self._apns_policy
+        reader = self._apns_grant_reader
+        if not self._apns_critical or policy is None or reader is None:
+            return False
+        context = CriticalContext(
+            platform=device.platform,
+            event_type=data.get("type", ""),
+            severity=str(alert.severity),
+            state=str(alert.state),
+            alert_id=alert.id,
+            project_id=alert.project_id,
+            check_id=alert.check_id,
+            admin_id=admin_id,
+            device_id=device.id,
+        )
+        if not policy.candidate(context):
+            return False
+        try:
+            # Future trusted reader is bounded; errors/timeouts degrade to
+            # ordinary delivery without exposing device or failure details.
+            grant = await asyncio.wait_for(reader(context), timeout=1.0)
+            return policy.permits(context, grant, now())
+        except Exception:  # noqa: BLE001
+            logger.warning("APNs Critical evidence unavailable; using ordinary push")
+            return False
+
     async def _fan_out(
-        self, devices: list[DeviceRef], alert: Alert, data: dict[str, str]
+        self, devices: list[DeviceRef], alert: Alert, data: dict[str, str], *, admin_id: str
     ) -> list[tuple[DeviceRef, PushResult]]:
         """Отправить одно и то же во все устройства адресата.
 
@@ -203,22 +248,30 @@ class PushDispatcher:
         results: list[tuple[DeviceRef, PushResult]] = []
 
         for device in devices:
-            # iOS получает системный баннер вместе с данными, Android — только
-            # данные и строит уведомление сам, в нужном канале (план 2.17).
-            apns_alert = (
-                {"title": "Проблема устранена", "body": _subtitle(alert)}
-                if device.platform == "ios"
-                else None
-            )
+            # Android data and collapse behavior stay exactly as before.
+            # iOS has its own truthful, neutral banner and minimal data;
+            # explicit Critical approval is checked for each recipient/device.
+            if device.platform == "ios":
+                apns_alert = ios_banner(data.get("type", ""), str(alert.state))
+                payload = ios_data(data, apns_alert)
+                critical = await self._critical_for(device, alert, data, admin_id)
+                # Android collapse keys do not apply to APNs; avoid sending
+                # raw dedup identifiers to the iOS push envelope.
+                collapse_key = None
+            else:
+                apns_alert = None
+                payload = data
+                critical = False
+                collapse_key = alert.dedup_key
             results.append(
                 (
                     device,
                     await self._fcm.send_data(
                         device.token,
-                        data,
-                        collapse_key=alert.dedup_key,
+                        payload,
+                        collapse_key=collapse_key,
                         apns_alert=apns_alert,
-                        apns_critical=self._apns_critical,
+                        apns_critical=critical,
                     ),
                 )
             )

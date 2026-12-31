@@ -2,6 +2,7 @@
 
 import sqlite3
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import ColumnElement, case, func, select, text
@@ -157,18 +158,37 @@ async def _lock_ingest_project(session: AsyncSession, project_id: str) -> Projec
     return locked
 
 
+@dataclass(frozen=True)
+class EventIngestResult:
+    """Internal side-effect receipt; not part of the external event schema."""
+
+    alert: Alert
+    created: bool
+    new_resolution: bool = False
+
+
 async def ingest_event(
     session: AsyncSession,
     project: Project,
     event: IncomingEvent,
 ) -> tuple[Alert, bool]:
-    """Обработать входящее событие.
+    """Legacy callers keep the (alert, created) contract."""
+    result = await ingest_event_result(session, project, event)
+    return result.alert, result.created
 
-    Возвращает `(alert, created)`. `created=False` означает, что алерт с таким
-    `dedup_key` уже шёл в том же аутентифицированном проекте: инцидент тот же,
-    эскалация заново не запускается, растёт только счётчик (задача 2.4).
-    Поле event.project не является источником прав; его legacy-строка только
-    участвует в построении ключа, если явный ключ отсутствует.
+
+async def ingest_event_result(
+    session: AsyncSession,
+    project: Project,
+    event: IncomingEvent,
+) -> EventIngestResult:
+    """Process one authenticated event under the existing project/row locks.
+
+    created distinguishes a new incident from an existing/history result.
+    new_resolution distinguishes the *actual* state transition from history
+    replay; the HTTP caller may notify exactly that transition after commit.
+    Neither flag proves delivery; a crash after commit is still best-effort.
+    event.project is not authority; it only participates in a legacy key.
     """
     dedup_key = _validated_dedup_key(event)
     project_id = project.id  # authority: authenticated Project, never payload text
@@ -196,7 +216,7 @@ async def ingest_event(
         alert.occurrences += 1
         alert.last_seen_at = now()
         await session.flush()
-        return alert, False
+        return EventIngestResult(alert, created=False)
 
     host = await upsert_host(session, project, event.host)
     check = await upsert_check(session, project, host, event.check, event.severity)
@@ -225,7 +245,7 @@ async def ingest_event(
     session.add(alert)
     await session.flush()
     await _arm_first_timer(session, alert)
-    return alert, True
+    return EventIngestResult(alert, created=True)
 
 
 async def _arm_first_timer(session: AsyncSession, alert: Alert) -> None:
@@ -252,7 +272,7 @@ async def _arm_first_timer(session: AsyncSession, alert: Alert) -> None:
 
 async def _ingest_resolved(
     session: AsyncSession, project_id: str, dedup_key: str, alert: Alert | None
-) -> tuple[Alert, bool]:
+) -> EventIngestResult:
     """Закрыть алерт по событию resolved: остановить таймеры (задача 2.6).
 
     `created` всегда False: resolved никогда не создаёт алерт, он только
@@ -273,10 +293,12 @@ async def _ingest_resolved(
         previous = history.scalar_one_or_none()
         if previous is None:
             raise AlertError("нет алерта в этом проекте: закрывать нечего")
-        return previous, False
+        # A terminal history lookup is an acknowledgement to the source only.
+        # It must never emit a new resolved notification (including EXPIRED).
+        return EventIngestResult(previous, created=False)
 
     await transition(session, alert, AlertState.RESOLVED)
-    return alert, False
+    return EventIngestResult(alert, created=False, new_resolution=True)
 
 
 async def resolve_profile_id(session: AsyncSession, project: Project, severity: Severity) -> str:
@@ -429,8 +451,35 @@ async def snooze_alert(session: AsyncSession, alert: Alert, minutes: int) -> dat
 
 
 async def resolve_alert(session: AsyncSession, alert: Alert) -> Alert:
-    """Устранить алерт вручную: остановить таймеры (задача 2.6)."""
-    return await transition(session, alert, AlertState.RESOLVED)
+    """Preserve the service's original return value for existing callers."""
+    resolved, _changed = await resolve_alert_result(session, alert)
+    return resolved
+
+
+async def resolve_alert_result(session: AsyncSession, alert: Alert) -> tuple[Alert, bool]:
+    """Resolve by identity with the same lock order as source ingest.
+
+    The HTTP route may initially have loaded a stale ORM instance. Lock its
+    project first (SQLite writer lock / PG row lock), then refresh and lock
+    the incident before deciding whether a new resolution actually occurred.
+    The returned flag is valid only if the caller successfully commits.
+    """
+    project_id, alert_id = alert.project_id, alert.id
+    await _lock_ingest_project(session, project_id)
+    locked = (
+        await session.execute(
+            select(Alert)
+            .where(Alert.id == alert_id, Alert.project_id == project_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if locked is None:
+        raise AlertError("Алерт не найден")
+    if AlertState(locked.state) is AlertState.RESOLVED:
+        return locked, False
+    # Preserve the existing state-machine's 409 for EXPIRED/invalid states.
+    return await transition(session, locked, AlertState.RESOLVED), True
 
 
 async def reassign_alert(

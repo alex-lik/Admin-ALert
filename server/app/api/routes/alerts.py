@@ -239,13 +239,22 @@ async def resolve_alert_route(
     alert = await _load_alert(session, alert_id)
 
     try:
-        await alerts_service.resolve_alert(session, alert)
+        alert, changed = await alerts_service.resolve_alert_result(session, alert)
+    except alerts_service.AlertIngestBusy as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Приём событий временно занят; повторите запрос",
+            headers={"Retry-After": "1"},
+        ) from exc
     except alerts_service.AlertError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     await session.commit()
 
-    notified = await _notify_resolved(alert.id)
+    # Successful manual replay has the same response fields; it does not
+    # page the duty admin again. Source and manual routes share lock order.
+    notified = await _notify_resolved(alert.id) if changed else "skipped"
 
     return {"alert_id": alert.id, "state": alert.state, "notified": notified}
 

@@ -7,8 +7,13 @@ from fastapi import APIRouter, Header, HTTPException, status
 from fastapi.responses import JSONResponse
 
 from app.api.deps import SessionDep, resolve_project
-from app.schemas.events import EventAccepted, EventStatus, IncomingEvent
-from app.services.alerts import AlertError, AlertIngestBusy, AlertInputError, ingest_event
+from app.schemas.events import EventAccepted, IncomingEvent
+from app.services.alerts import (
+    AlertError,
+    AlertIngestBusy,
+    AlertInputError,
+    ingest_event_result,
+)
 from app.services.metrics import metrics
 from app.services.ratelimit import get_limiter
 
@@ -73,7 +78,8 @@ async def receive_event(
         )
 
     try:
-        alert, created = await ingest_event(session, project, event)
+        result = await ingest_event_result(session, project, event)
+        alert, created = result.alert, result.created
     except AlertInputError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
@@ -100,7 +106,9 @@ async def receive_event(
     # 2.6). Отдельный сигнал важен: без него ночной дежурный не узнает, что
     # можно спать. Уведомление всегда после коммита и всегда best-effort:
     # упавший Google не должен превращать 202 источника в ошибку.
-    if event.status is EventStatus.RESOLVED:
+    # The receipt was decided under the project/incident locks, not from
+    # the caller's status or duplicate flag. History replay stays silent.
+    if result.new_resolution:
         await _notify_resolved(alert.id)
 
     return EventAccepted(

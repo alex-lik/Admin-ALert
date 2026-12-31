@@ -274,8 +274,8 @@ async def test_apns_critical_sound_requires_flag(
     ("error_code", "expect_invalid"),
     [
         ("UNREGISTERED", True),
-        ("INVALID_ARGUMENT", True),
-        ("SENDER_ID_MISMATCH", True),
+        ("INVALID_ARGUMENT", False),
+        ("SENDER_ID_MISMATCH", False),
         ("QUOTA_EXCEEDED", False),
         ("UNAVAILABLE", False),
         ("INTERNAL", False),
@@ -288,11 +288,12 @@ async def test_error_classification(
     expect_invalid: bool,
 ) -> None:
     """Разделение «токен мёртв» и «сеть легла» — главное в разборе ошибок."""
-    mock_responses["send_status"] = 400
+    status_code = 404 if error_code == "UNREGISTERED" else 400
+    mock_responses["send_status"] = status_code
     mock_responses["send_body"] = {
         "error": {
-            "code": 400,
-            "status": "INVALID_ARGUMENT",
+            "code": status_code,
+            "status": "NOT_FOUND" if error_code == "UNREGISTERED" else "INVALID_ARGUMENT",
             "message": "test",
             "details": [
                 {
@@ -309,16 +310,17 @@ async def test_error_classification(
     assert result.token_invalid is expect_invalid
 
 
-async def test_404_without_error_code_is_dead_token(
+async def test_404_without_typed_code_does_not_disable_token(
     fcm: FcmClient, mock_responses: dict[str, Any]
 ) -> None:
-    """FCM отвечает 404 и без errorCode, когда токена просто нет."""
+    """Ambiguous 404 can also mean wrong project/endpoint: never disable it."""
     mock_responses["send_status"] = 404
     mock_responses["send_body"] = {"error": {"code": 404, "status": "NOT_FOUND", "message": ""}}
 
     result = await fcm.send_data("token-1", {"a": "b"})
 
-    assert result.outcome == "invalid_token"
+    assert result.outcome == "failed"
+    assert result.token_invalid is False
 
 
 async def test_server_error_is_retryable(fcm: FcmClient, mock_responses: dict[str, Any]) -> None:
@@ -461,7 +463,8 @@ async def test_dead_token_disables_device(
 
     mock_responses["send_status"] = 404
     mock_responses["send_body"] = {
-        "error": {"code": 404, "status": "NOT_FOUND", "message": "Requested entity was not found."}
+        "error": {"code": 404, "status": "NOT_FOUND", "message": "Requested entity was not found.",
+                  "details": [{"@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError", "errorCode": "UNREGISTERED"}]}
     }
 
     outcome, note = await PushDispatcher(session_factory, fcm).send(
@@ -498,7 +501,8 @@ async def test_one_dead_device_among_healthy(
         if b"token-dead" in request.content:
             return httpx.Response(
                 404,
-                json={"error": {"code": 404, "status": "NOT_FOUND", "message": "no such token"}},
+                json={"error": {"code": 404, "status": "NOT_FOUND", "message": "no such token",
+                                "details": [{"@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError", "errorCode": "UNREGISTERED"}]}},
             )
         return httpx.Response(200, json={"name": "ok"})
 

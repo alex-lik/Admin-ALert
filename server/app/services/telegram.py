@@ -24,6 +24,22 @@ import httpx
 
 logger = logging.getLogger("admin-alert.telegram")
 
+
+class _BotURLLogFilter(logging.Filter):
+    """HTTPX INFO request summaries contain the Bot API credential in the URL.
+
+    Keep all unrelated HTTPX records; suppress only exact Telegram Bot API URL
+    summaries before handlers/propagation. Do not change global log levels.
+    """
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            return "https://api.telegram.org/bot" not in record.getMessage().lower()
+        except Exception:  # logging must not break a provider request
+            return False
+
+
+_BOT_URL_LOG_FILTER = _BotURLLogFilter()
+
 API_BASE = "https://api.telegram.org/bot{token}/{method}"
 TIMEOUT_SECONDS = 10.0
 
@@ -41,7 +57,7 @@ class TelegramNotConfigured(RuntimeError):
 
 @dataclass(frozen=True)
 class TelegramResult:
-    outcome: str  # delivered | failed | skipped
+    outcome: str  # delivered (provider accepted) | failed | skipped | unknown
     note: str | None = None
     message_id: int | None = None
 
@@ -66,6 +82,8 @@ class TelegramClient:
     def __init__(self, token: str | None, *, http: httpx.AsyncClient | None = None) -> None:
         self._token = token
         self._http = http
+        if token:
+            logging.getLogger("httpx").addFilter(_BOT_URL_LOG_FILTER)
 
     @property
     def configured(self) -> bool:
@@ -85,30 +103,40 @@ class TelegramClient:
         if not self._token:
             return TelegramResult("skipped", "Telegram не настроен: нет токена бота")
 
-        client = await self._client()
         try:
+            client = await self._client()
             response = await client.post(
                 API_BASE.format(token=self._token, method=method),
                 json=payload,
                 timeout=TIMEOUT_SECONDS,
+                follow_redirects=False,
             )
-        except httpx.HTTPError as exc:
-            return TelegramResult("failed", f"Telegram недоступен: {type(exc).__name__}: {exc}")
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            return TelegramResult("failed", "Telegram недоступен: соединение не установлено")
+        except Exception:  # noqa: BLE001 — bot URL includes a secret; never echo it
+            return TelegramResult("unknown", "Telegram: результат запроса неизвестен")
 
         if response.status_code != 200:
-            return TelegramResult(
-                "failed", f"Telegram HTTP {response.status_code}: {response.text[:200]}"
-            )
+            outcome = "unknown" if 200 <= response.status_code < 300 else "failed"
+            return TelegramResult(outcome, f"Telegram HTTP {response.status_code}")
 
-        body = response.json()
-        if not body.get("ok"):
-            # Telegram возвращает 200 с ok:false — причина описана словами,
-            # и она единственная полезная вещь в ответе.
-            return TelegramResult("failed", f"Telegram: {body.get('description', 'без описания')}")
+        try:
+            body = response.json()
+        except (ValueError, TypeError):
+            return TelegramResult("unknown", "Telegram: ответ не распознан")
+        if not isinstance(body, dict) or type(body.get("ok")) is not bool:
+            return TelegramResult("unknown", "Telegram: подтверждение не распознано")
+        if body["ok"] is False:
+            code = body.get("error_code")
+            suffix = f" ({code})" if type(code) is int and 100 <= code <= 599 else ""
+            return TelegramResult("failed", f"Telegram: запрос отклонён{suffix}")
 
         result = body.get("result")
         message_id = result.get("message_id") if isinstance(result, dict) else None
-        return TelegramResult("delivered", None, message_id)
+        if method == "sendMessage" and (type(message_id) is not int or message_id <= 0):
+            return TelegramResult("unknown", "Telegram: отправка не подтверждена")
+        return TelegramResult("delivered", None, message_id if type(message_id) is int else None)
+
 
     async def send_alert(
         self,

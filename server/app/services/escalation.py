@@ -250,7 +250,7 @@ async def poll_once(
                 processed += 1
         except Exception:
             # Один битый алерт не должен останавливать весь проход.
-            logger.exception("воркер: алерт %s не обработан", alert_id)
+            logger.warning("worker alert processing failed; transaction rolled back")
             await session.rollback()
 
     # Backlog после прохода: если очередь не уменьшилась, эскалация не
@@ -391,7 +391,13 @@ async def process_due_alert(
             "устройство не на связи: heartbeat давно не приходил, шаг пропущен",
         )
     else:
-        outcome, note = await dispatch.send(current.channel, alert, target, step=current.step)
+        try:
+            outcome, note = await dispatch.send(current.channel, alert, target, step=current.step)
+        except Exception:  # noqa: BLE001 — provider may have accepted before exception
+            outcome, note = "unknown", "Результат отправки неизвестен"
+            logger.warning("dispatch result unknown")
+        if outcome not in ("delivered", "accepted", "failed", "skipped", "unknown", "busy", "no_answer"):
+            outcome, note = "unknown", "Некорректный результат отправки"
 
     if alert.assigned_admin_id is not None:
         # Existing dispatchers use "delivered" for provider acceptance; this
@@ -400,7 +406,7 @@ async def process_due_alert(
             outcome = "accepted"
             note = (note + "; " if note else "") + "Провайдер принял; доставка на устройство не подтверждена"
             alert.assignment_last_delivery_status = "provider_accepted"
-        elif outcome in ("failed", "skipped"):
+        elif outcome in ("failed", "skipped", "unknown"):
             alert.assignment_last_delivery_status = outcome
         else:
             alert.assignment_last_delivery_status = "unconfirmed"
@@ -422,7 +428,9 @@ async def process_due_alert(
     await transition(session, alert, AlertState.NOTIFYING)
     metrics.step(current.channel, outcome)
 
-    if outcome == "failed":
+    if outcome in ("failed", "unknown", "busy", "no_answer"):
+        # The observed attempt is persisted. Use the next profile step, never
+        # automatically repeat the same uncertain provider request.
         next_at = moment + timedelta(seconds=soon_seconds)
     else:
         following = next((d for d in definitions if d.step > current.step), None)

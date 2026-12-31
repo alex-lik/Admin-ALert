@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     # Таймеры живут в БД (next_action_at), воркер только опрашивает — так они переживают рестарт.
     worker_poll_interval_seconds: int = 5
     worker_batch_size: int = 100
+    # 0 retains the existing unconnected call channel. Only an approved
+    # isolated policy may choose positive pacing; no provider is enabled here.
+    worker_call_min_interval_seconds: int = Field(default=0, ge=0, le=3600)
     # Устройство считается молчащим, если heartbeat старше этого. Молчащий
     # телефон push не ждёт: шаг помечается сорванным, эскалация ускоряется
     # в сторону звонка (задача 2.21).

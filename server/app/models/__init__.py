@@ -1,4 +1,5 @@
 from app.models.base import Base, TimestampMixin
+from app.models.call_admission import CallAdmissionState
 from app.models.entities import (
     Admin,
     Alert,
@@ -27,6 +28,7 @@ __all__ = [
     "AlertState",
     "AlertStep",
     "Base",
+    "CallAdmissionState",
     "Check",
     "Device",
     "EscalationProfile",

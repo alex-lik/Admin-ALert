@@ -34,6 +34,7 @@ from app.models.entities import (
 )
 from app.models.enums import AlertState
 from app.services.alerts import coerce_aware, new_id, now, transition
+from app.services.call_admission import CallAdmissionPort
 from app.services.metrics import metrics
 from app.services.quiet import QuietWindow
 
@@ -186,6 +187,7 @@ async def poll_once(
     batch_size: int = 100,
     heartbeat_stale_seconds: int = 900,
     window: QuietWindow | None = None,
+    call_admission: CallAdmissionPort | None = None,
 ) -> int:
     """Один проход воркера. Возвращает число обработанных алертов.
 
@@ -221,11 +223,12 @@ async def poll_once(
                 dispatch,
                 heartbeat_stale_seconds=heartbeat_stale_seconds,
                 window=window,
+                call_admission=call_admission,
             )
             # deferred — это не обработка: алерт честно перенесён на утро.
             # Считать его обработанным значило бы показывать в мониторинге
             # работу, которой не было.
-            if outcome not in ("skipped", "deferred"):
+            if outcome not in ("skipped", "deferred", "deferred_call"):
                 processed += 1
         except Exception:
             # Один битый алерт не должен останавливать весь проход.
@@ -248,6 +251,7 @@ async def process_due_alert(
     final_grace_seconds: int = FINAL_GRACE_SECONDS,
     soon_seconds: int = RETRY_SOON_SECONDS,
     window: QuietWindow | None = None,
+    call_admission: CallAdmissionPort | None = None,
 ) -> str:
     """Обработать один просроченный алерт.
 
@@ -260,7 +264,7 @@ async def process_due_alert(
     # Профиль со шагами нужен движку, project и host — диспетчеру: из них он
     # собирает текст уведомления. Всё грузим явно: ленивая загрузка на
     # AsyncSession запрещена и падает с MissingGreenlet ровно в момент отправки.
-    result = await session.execute(
+    stmt = (
         select(Alert)
         .where(Alert.id == alert_id)
         .options(
@@ -270,6 +274,11 @@ async def process_due_alert(
             selectinload(Alert.check),
         )
     )
+    if call_admission is not None and session.get_bind().dialect.name == "postgresql":
+        # Each due row is rechecked under its own lock. A previous alert's
+        # commit released the outer batch lock; do not use stale identity data.
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    result = await session.execute(stmt)
     alert = result.scalar_one_or_none()
     if alert is None:
         return "skipped"
@@ -323,6 +332,29 @@ async def process_due_alert(
             alert.profile_id,
         )
         return "deferred"
+
+    # Opt-in durable pacing before a call attempt. Do not advance or drop
+    # a deferred alert: its original step remains due for later processing.
+    # The separate gate transaction has committed before an allowed send.
+    if current.channel == "call" and call_admission is not None:
+        reason = "capacity"
+        try:
+            decision = await call_admission.reserve()
+            retry_at = decision.retry_at
+            if decision.allowed is not True and retry_at is None:
+                raise RuntimeError("Call admission returned no retry time")
+        except Exception:  # Storage unavailable: no unbounded fallback calls.
+            logger.warning("Call admission unavailable; deferring call step")
+            reason = "storage"
+            decision = None
+            retry_at = moment + timedelta(seconds=RETRY_SOON_SECONDS)
+        if decision is None or decision.allowed is not True:
+            alert.next_action_at = max(
+                moment + timedelta(seconds=1), coerce_aware(retry_at)
+            )
+            await session.commit()
+            metrics.increment("adminalert_call_admission_deferred_total", {"reason": reason})
+            return "deferred_call"
 
     outcome: str
     note: str | None

@@ -30,6 +30,8 @@ from app.services.alerts import (
     AlertIngestBusy,
     AlertInputError,
     ingest_event,
+    ingest_event_result,
+    resolve_alert_result,
     transition,
 )
 
@@ -344,3 +346,108 @@ class ProjectDedupSqliteContract(unittest.TestCase):
                 and "alerts.dedup_key =" in s and "FOR UPDATE" in s
                 for s in statements)
         )
+
+
+    def _threaded_resolution(self, methods):
+        # Separate physical SQLite connections and OS threads, all in memory.
+        # This proves the exact service receipt under SQLite lock contention,
+        # not native aiosqlite, PostgreSQL concurrency or external delivery.
+        uri = "sqlite:///file:resolve-" + uuid4().hex + "?mode=memory&cache=shared&uri=true"
+        engine = create_engine(
+            uri,
+            connect_args={"check_same_thread": False, "timeout": 5},
+            poolclass=QueuePool,
+            pool_size=6,
+            max_overflow=2,
+        )
+        self.addCleanup(engine.dispose)
+        anchor = engine.connect()
+        self.addCleanup(anchor.close)
+        Base.metadata.create_all(engine)
+        seed(engine)
+
+        with Session(engine, expire_on_commit=False) as session:
+            alert, _ = ingest(session, A)
+            alert_id = alert.id
+            session.commit()
+        barrier = threading.Barrier(len(methods))
+
+        def worker(item):
+            index, method = item
+            for attempt in range(10):
+                with Session(engine, expire_on_commit=False) as session:
+                    if method == "source":
+                        target = session.get(Project, A)
+                    else:
+                        target = session.get(Alert, alert_id)
+                    assert target is not None
+                    if attempt == 0:
+                        barrier.wait(timeout=10)
+                    try:
+                        if method == "source":
+                            receipt = asyncio.run(
+                                ingest_event_result(
+                                    SyncBridge(session), target, incoming(status="resolved")
+                                )
+                            )
+                            outcome = receipt.alert.id, receipt.created, receipt.new_resolution
+                        else:
+                            resolved, changed = asyncio.run(
+                                resolve_alert_result(SyncBridge(session), target)
+                            )
+                            outcome = resolved.id, False, changed
+                        session.commit()
+                        return outcome
+                    except AlertIngestBusy:
+                        session.rollback()
+                time.sleep(0.02 * (index + 1) * (attempt + 1))
+            self.fail("fixture resolution busy retries exhausted")
+
+        with ThreadPoolExecutor(max_workers=len(methods)) as pool:
+            results = list(pool.map(worker, enumerate(methods)))
+        self.assertEqual({r[0] for r in results}, {alert_id})
+        self.assertFalse(any(r[1] for r in results))
+        self.assertEqual(sum(r[2] for r in results), 1)
+        with Session(engine) as session:
+            rows = session.scalars(select(Alert)).all()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].state, AlertState.RESOLVED)
+            self.assertIsNone(rows[0].next_action_at)
+
+    def test_parallel_source_resolution_single_receipt(self):
+        self._threaded_resolution(["source"] * 4)
+
+    def test_parallel_source_and_manual_resolution_single_receipt(self):
+        self._threaded_resolution(["source", "manual", "source", "manual"])
+
+    def test_manual_resolution_lock_order_postgres_compile_only(self):
+        engine = create_engine("sqlite:///:memory:")
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        seed(engine)
+        statements = []
+
+        class CompilePgBridge(SyncBridge):
+            def get_bind(self):
+                return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+            async def execute(self, statement, *args, **kwargs):
+                statements.append(str(statement.compile(dialect=postgresql.dialect())))
+                return self.session.execute(statement, *args, **kwargs)
+
+        with Session(engine, expire_on_commit=False) as session:
+            first, _ = ingest(session, A)
+            session.commit()
+            resolved, changed = asyncio.run(
+                resolve_alert_result(CompilePgBridge(session), first)
+            )
+            self.assertTrue(changed)
+            self.assertEqual(resolved.state, AlertState.RESOLVED)
+            session.commit()
+        locked = [stmt for stmt in statements if "FOR UPDATE" in stmt]
+        self.assertEqual(len(locked), 2)
+        self.assertIn("FROM projects", locked[0])
+        self.assertIn("projects.id =", locked[0])
+        self.assertIn("FROM alerts", locked[1])
+        self.assertIn("alerts.id =", locked[1])
+        self.assertIn("alerts.project_id =", locked[1])

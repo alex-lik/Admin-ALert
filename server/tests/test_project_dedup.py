@@ -327,7 +327,9 @@ async def test_http_authenticated_scope_and_no_foreign_resolve_notification(
             notify.assert_awaited_once_with(b.json()["alert_id"])
             bad = await post("fixture-key-a", event(dedup_key="z" * 256))
             assert bad.status_code == 422 and "z" * 256 not in bad.text
-            with patch.object(route, "ingest_event", side_effect=AlertIngestBusy("synthetic")):
+            with patch.object(
+                route, "ingest_event_result", side_effect=AlertIngestBusy("synthetic")
+            ):
                 busy = await post("fixture-key-a", event())
                 assert busy.status_code == 503 and busy.headers["Retry-After"] == "1"
             notify.assert_awaited_once_with(b.json()["alert_id"])

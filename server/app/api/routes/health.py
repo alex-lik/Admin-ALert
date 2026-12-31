@@ -33,7 +33,9 @@ async def prometheus_metrics() -> Response:
     `/health` нужен балансировщику и должен оставаться дешёвым.
     """
     from app.services.metrics import metrics
+    from app.services.ratelimit import get_limiter
 
+    metrics.ratelimit_status(get_limiter().status())
     return Response(content=metrics.render(), media_type="text/plain; version=0.0.4")
 
 
@@ -85,8 +87,14 @@ async def readiness(response: Response) -> dict[str, object]:
     if not ready:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
 
+    # Report limiter health without touching Redis from a health probe.
+    # The existing availability policy remains DB/backlog-based: degraded
+    # local quotas are explicitly weaker, not proof of global enforcement.
+    from app.services.ratelimit import get_limiter
+
     return {
         "status": "ready" if ready else "not_ready",
         "database": database,
         "backlog": backlog,
+        "ratelimit": get_limiter().status(),
     }

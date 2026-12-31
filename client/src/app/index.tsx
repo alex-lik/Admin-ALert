@@ -13,7 +13,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AlertCard } from '../components/AlertCard';
 import { AppText, Button, Card, EmptyState, Screen, SettingsIcon } from '../components/ui';
-import { fetchAlertOverview, getNotificationActionSession, subscribeAuthSession } from '../api/client';
+import { getNotificationActionSession, subscribeAuthSession } from '../api/client';
+import { fetchAlertOverview } from '../api/alertScreen';
 import { alertActive, type AlertOverview } from '../api/alertWire';
 import { palette, radius, spacing } from '../theme';
 import type { Alert } from '../types/alert';

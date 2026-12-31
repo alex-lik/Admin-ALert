@@ -109,8 +109,7 @@ export default function LoginScreen() {
         </Card>
 
         <AppText variant="captionMuted" color={palette.textMuted} style={styles.footer}>
-          Сессия хранится в защищённом хранилище устройства и не покидает его.
-          Токен доступа живёт 1 час, обновление — по refresh-токену.
+          Сессия пока хранится только в памяти приложения. После перезапуска нужно войти снова.
         </AppText>
       </Screen>
     </>

@@ -16,7 +16,6 @@
  *   и пока её нет, вход приходится повторять после перезапуска.
  */
 
-import { decodeAlert, decodeOverview, decodeReassignTargets, isAlertId, sameTarget, validatedReceipt, type ScreenAction, type ReassignTarget } from './alertWire';
 
 const DEFAULT_API_URL = 'http://10.0.2.2:8080/api/v1';
 
@@ -264,8 +263,12 @@ export async function postNotificationAlertAction(
 }
 
 /** Same session and transport policy as explicit notification actions. Never return stale data. */
-async function alertScreenRequest(path: string, session: number, body?: unknown): Promise<unknown> {
-  if (getNotificationActionSession() !== session || !notificationActionEndpointAllowed()) {
+export async function alertScreenRequest(path: string, session: number, body?: unknown): Promise<unknown> {
+  const read = path === '/alerts?limit=200' || path === '/oncall/roster' || path === '/oncall/whoami'
+    || /^\/alerts\/alt_[a-f0-9]{16}$/.test(path);
+  const mutation = /^\/alerts\/alt_[a-f0-9]{16}\/(ack|snooze|reassign)$/.test(path);
+  if (typeof session !== 'number' || getNotificationActionSession() !== session
+      || !notificationActionEndpointAllowed() || (body === undefined ? !read : !mutation)) {
     throw new ApiError(401, 'Войдите в защищённый сеанс');
   }
   const controller = new AbortController();
@@ -286,38 +289,6 @@ async function alertScreenRequest(path: string, session: number, body?: unknown)
         : status === 409 ? 'Состояние изменилось или действие недоступно'
           : 'Ответ не подтверждён');
   } finally { clearTimeout(timeout); }
-}
-
-export async function fetchAlertOverview(session: number) {
-  return decodeOverview(await alertScreenRequest('/alerts?limit=200', session));
-}
-export async function fetchAlertDetail(id: string, session: number) {
-  if (!isAlertId(id)) throw new ApiError(404, 'Алерт не найден');
-  return decodeAlert(await alertScreenRequest('/alerts/' + id, session), id, true);
-}
-export async function fetchReassignTargets(session: number): Promise<ReassignTarget[]> {
-  const [roster, self] = await Promise.all([
-    alertScreenRequest('/oncall/roster', session), alertScreenRequest('/oncall/whoami', session),
-  ]);
-  if (getNotificationActionSession() !== session) throw new ApiError(401, 'Сеанс изменился');
-  return decodeReassignTargets(roster, self);
-}
-
-export async function submitAlertScreenAction(id: string, action: ScreenAction, session: number): Promise<boolean> {
-  if (!isAlertId(id) || getNotificationActionSession() !== session || !action
-      || !['ack', 'snooze-15', 'reassign'].includes(action.kind)) return false;
-  // Never replay an ambiguous mutation. Re-read the exact selected roster entry before transfer.
-  try {
-    if (action.kind === 'reassign') {
-      const fresh = await fetchReassignTargets(session);
-      if (!action.target || !fresh.some((candidate) => sameTarget(candidate, action.target))) return false;
-    }
-    const target = action.kind === 'reassign' ? 'reassign' : action.kind === 'ack' ? 'ack' : 'snooze';
-    const body = action.kind === 'reassign' ? { admin_id: action.target.id }
-      : action.kind === 'ack' ? {} : { minutes: 15 };
-    const receipt = await alertScreenRequest('/alerts/' + id + '/' + target, session, body);
-    return getNotificationActionSession() === session && validatedReceipt(receipt, id, action);
-  } catch { return false; }
 }
 
 /** Собирательный объект для вызовов из компонентов. */

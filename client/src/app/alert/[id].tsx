@@ -2,12 +2,11 @@
 import { Stack, router, useLocalSearchParams } from 'expo-router';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { StyleSheet, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { EscalationTimeline } from '../../components/AlertCard';
 import { AppText, Badge, Button, Card, Divider, FieldRow, Screen, SectionHeader, StateBadge } from '../../components/ui';
-import {
-  fetchAlertDetail, fetchReassignTargets, getNotificationActionSession,
-  submitAlertScreenAction, subscribeAuthSession,
-} from '../../api/client';
+import { getNotificationActionSession, subscribeAuthSession } from '../../api/client';
+import { fetchAlertDetail, fetchReassignTargets, submitAlertScreenAction } from '../../api/alertScreen';
 import { alertActive, alertTransferable, isAlertId, type ReassignTarget, type ScreenAction } from '../../api/alertWire';
 import type { Alert } from '../../types/alert';
 import { palette, spacing } from '../../theme';
@@ -22,6 +21,7 @@ export default function AlertDetailScreen() {
 }
 
 function AuthenticatedDetail({ id, session }: { id: string; session: number }) {
+  const insets = useSafeAreaInsets();
   const [alert, setAlert] = useState<Alert | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -105,7 +105,7 @@ function AuthenticatedDetail({ id, session }: { id: string; session: number }) {
   const active = alertActive(alert.state), transferable = alertTransferable(alert.state);
   return <>
     <Stack.Screen options={{ title: 'Алерт', headerShown: false }} />
-    <Screen>
+    <Screen contentStyle={{ paddingTop: insets.top + spacing.md, paddingBottom: insets.bottom + spacing.md }}>
       <Button label="К списку" variant="ghost" onPress={() => router.replace('/')} />
       <AppText variant="display">{alert.project.name}</AppText>
       <View style={styles.badges}>

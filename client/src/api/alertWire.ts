@@ -88,7 +88,7 @@ export function decodeOverview(value: unknown): AlertOverview {
   const items = row.items.map((item) => decodeAlert(item));
   const total = count(row.total), active = count(row.active_count), critical = count(row.critical_count);
   if (new Set(items.map((item) => item.id)).size !== items.length || items.length > total
-      || critical > active || active > total) return invalid();
+      || (total > 0 && items.length === 0) || critical > active || active > total) return invalid();
   return { items, total, active, critical };
 }
 

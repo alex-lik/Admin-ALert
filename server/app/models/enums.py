@@ -54,7 +54,7 @@ ALLOWED_TRANSITIONS: dict[AlertState, frozenset[AlertState]] = {
         }
     ),
     AlertState.ESCALATED: frozenset(
-        {AlertState.NOTIFYING, AlertState.RESOLVED, AlertState.EXPIRED}
+        {AlertState.NOTIFYING, AlertState.ACKED, AlertState.RESOLVED, AlertState.EXPIRED}
     ),
     AlertState.ACKED: frozenset(
         {

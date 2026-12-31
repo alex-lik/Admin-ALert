@@ -266,14 +266,26 @@ async def ack_alert(
 
     Возвращает список того, что остановлено, — клиенту есть что показать.
     """
-    if AlertState(alert.state) is AlertState.RESOLVED:
+    current = AlertState(alert.state)
+    if current is AlertState.RESOLVED:
         raise AlertError("алерт уже устранён")
+    if current is AlertState.EXPIRED:
+        raise AlertError("срок эскалации алерта истёк")
+    if current is AlertState.ACKED:
+        # A repeated request by the original actor is an idempotent ACK.
+        # Reassign is the explicit workflow for changing ownership; never
+        # silently overwrite the first acknowledgement or append a new step.
+        if alert.acked_by_id == admin_id and alert.acked_at is not None:
+            return []
+        raise AlertError("алерт уже подтверждён")
+    if not can_transition(current, AlertState.ACKED):
+        raise AlertError("состояние алерта не допускает подтверждение")
 
     stopped: list[str] = []
 
     if alert.next_action_at is not None:
         stopped.append(f"таймер следующего шага ({alert.next_action_at:%H:%M:%S})")
-    if AlertState(alert.state) in (AlertState.NOTIFYING, AlertState.ESCALATED):
+    if current in (AlertState.NOTIFYING, AlertState.ESCALATED):
         stopped.append("повторные push-уведомления")
         stopped.append("звонок")
         stopped.append("напоминания в Telegram")
@@ -281,7 +293,6 @@ async def ack_alert(
         stopped.append("отложение")
         alert.snoozed_until = None
 
-    alert.acked_at = now()
     alert.acked_by_id = admin_id
 
     await transition(session, alert, AlertState.ACKED)
